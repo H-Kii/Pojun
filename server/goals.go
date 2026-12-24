@@ -41,10 +41,19 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 }
 
-// goalsDecomposeTimeout 是第 0 轮目标拆解（单条 LLM 调用）的墙钟上限。
-// 实测正常拆解 30 秒～2 分钟（思考型模型偏慢），5 分钟给足冗余；上游挂起时
-// 最多损失这 5 分钟就走回退路径，任务不再可能永久卡在 created。
-const goalsDecomposeTimeout = 5 * time.Minute
+// goalsDecomposeTimeout 是第 0 轮目标拆解的总墙钟上限（含内部重试）。
+// 实测正常拆解 30 秒～2 分钟（思考型模型偏慢）。上游慢/挂起时的最坏路径：
+// attemptTimeout（2 分钟）单次尝试先死 → 链上换 profile 再试一次 → 仍失败走
+// 「原始目标单目标」兜底——总损失被本值封顶，任务不再可能永久卡在 created。
+// （内部版 v0.12.75 取长，批七 A13：任务 #114 实测 MiMo 晚高峰 latency 299998ms
+// 吃满整窗，重试/链切换全部没机会触发。）
+const goalsDecomposeTimeout = 8 * time.Minute
+
+// goalsDecomposeAttemptTimeout 是拆解单次 LLM 尝试的墙钟。旧实现一次 5 分钟
+// 干等：晚高峰上游排队 4 分钟吃满整窗，重试/链切换全部没机会触发就整窗报废。
+// 单次收紧到 2 分钟，让「上游挂起」尽早判死并进入换 profile 重试或兜底；
+// 正常拆解（30s~2min）不受影响。
+const goalsDecomposeAttemptTimeout = 2 * time.Minute
 
 func (s *Server) startTaskEngine(t *Task) {
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
@@ -61,7 +70,10 @@ func (s *Server) startTaskEngine(t *Task) {
 	// 目标作为单目标」的既有回退路径，任务照常起跑。
 	decomposeCtx, cancel := context.WithTimeout(ctx, goalsDecomposeTimeout)
 	defer cancel()
-	goals := s.createGoals(decomposeCtx, t, func(r db.Activity) {
+	// 分层重试（内部版 v0.12.75 取长，批七 A13）：总窗内至多两次尝试（每次
+	// attemptTimeout），失败且窗口剩余够就再试一次；两次都空走原始目标兜底。
+	// 拆解没有部分产出问题（set_goals 写库原子，已写入的 goal 会在重试中被读回）。
+	goals := s.decomposeWithRetry(decomposeCtx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
 	if errors.Is(decomposeCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
@@ -413,6 +425,30 @@ func (s *Server) reviveTask(t *Task) {
 // is used verbatim as a single goal so the task still has something to judge against.
 // Returns the seeded specs so callers can emit activity records for them.
 // emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
+// decomposeWithRetry 在总墙钟内做至多两次拆解尝试（每次 attemptTimeout）。
+// 第一次产出为空（LLM 错误/超时/无 set_goals 写入）且窗口剩余 ≥ attemptTimeout
+// 时再试一次；两次都空返回 nil（调用方走原始目标兜底）。拆解没有部分产出问题
+// （set_goals 写库是原子的，已写入的 goal 会在第二次尝试中被 createGoals 读回），
+// 所以重试是安全的。（内部版 v0.12.75 取长，批七 A13。）
+func (s *Server) decomposeWithRetry(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
+	specs := s.createGoals(ctx, t, emit)
+	if len(specs) > 0 {
+		return specs
+	}
+	if ctx.Err() != nil {
+		return nil // 外层取消/总墙钟到：不再重试
+	}
+	// 第一次失败：窗口剩余不足一次完整尝试就不重试（半窗重试只会再吃一次超时）。
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline && time.Until(deadline) < goalsDecomposeAttemptTimeout {
+		return nil
+	}
+	log.Printf("[goals] task %s 目标拆解无产出，%.0f 分钟窗口内重试一次", t.ID, goalsDecomposeAttemptTimeout.Minutes())
+	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+		Summary: "目标拆解首次尝试无产出（上游慢或故障），重试一次…"})
+	return s.createGoals(ctx, t, emit)
+}
+
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
 	if t == nil {
 		return nil

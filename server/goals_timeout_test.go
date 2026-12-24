@@ -9,18 +9,23 @@ import (
 
 // 目标拆解必须自带墙钟：任务未配 timeout_seconds 时 execContextFor 无
 // deadline，上游挂起曾让任务永久卡在 created（2026-10-30 Kali 实测）。
-// 本测试用超短 override 验证：拆解 ctx 到点后 DeadlineExceeded 向上可见，
-// startTaskEngine 据此走「拆解无产出」回退而不是无限等。
+// v0.12.75 取长（批七 A13）：总窗 8 分钟、单次尝试 2 分钟——上游慢响应
+// （#114 实测 MiMo 晚高峰 latency 299998ms 吃满整窗）在 2 分钟内判死，
+// 窗口剩余足够时再试一次，平均比「一次 5 分钟干等」快 3 分钟进可运行态。
+// 本测试验证常量口径与 DeadlineExceeded 的向上可见性（startTaskEngine 的
+// 回退判定依赖 errors.Is(DeadlineExceeded)）。
 func TestGoalsDecomposeTimeoutConstant(t *testing.T) {
-	if goalsDecomposeTimeout != 5*time.Minute {
-		t.Fatalf("goalsDecomposeTimeout=%v，应为 5 分钟（正常拆解 30s~2min，留足冗余）",
+	if goalsDecomposeTimeout != 8*time.Minute {
+		t.Fatalf("goalsDecomposeTimeout=%v，应为 8 分钟总窗（含一次重试）",
 			goalsDecomposeTimeout)
 	}
-	// 语义自检：DeadlineExceeded 可以从带超时的 ctx 上被 errors.Is 识别——
-	// startTaskEngine 的回退判定依赖这个行为。
-	// 注意不能写「sleep 2ms 后断言」：CI 高负载下 1ms 定时器的触发可能晚于
-	// 2ms（v0.3.94 CI 实测翻车），改为有界轮询——deadline 到点即过，100ms
-	// 仍未到才算失败（正常机器 <1ms）。
+	if goalsDecomposeAttemptTimeout != 2*time.Minute {
+		t.Fatalf("goalsDecomposeAttemptTimeout=%v，应为 2 分钟单次尝试",
+			goalsDecomposeAttemptTimeout)
+	}
+	if goalsDecomposeAttemptTimeout >= goalsDecomposeTimeout {
+		t.Fatal("单次尝试必须小于总窗，否则重试永远没有机会触发")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	defer cancel()
 	deadline := time.Now().Add(100 * time.Millisecond)
