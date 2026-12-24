@@ -581,6 +581,10 @@ const (
 	IntentStopError = "error"
 	// IntentStopTaskTimeout 任务级超时收尾时被取消。
 	IntentStopTaskTimeout = "task_timeout"
+	// IntentStopTaskSettled 任务收尾（轮数/预算/人工结束）时被截断：平台已要求
+	// 「只写回、然后结束」，收尾窗口内仍未结束而被取消。不是超时——界面上不该
+	// 把「到轮数上限」读成「时间到了」。
+	IntentStopTaskSettled = "task_settled"
 	// IntentStopTaskDone 任务已完成，本意图被取消（结果已无意义）。
 	IntentStopTaskDone = "task_done"
 	// IntentStopKilled 被规划者终止。

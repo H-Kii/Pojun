@@ -734,6 +734,13 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS autopilot_extensions INTEGER NOT NULL
 CREATE INDEX IF NOT EXISTS idx_tasks_autopilot ON tasks(created_at DESC)
     WHERE autopilot AND deleted_at IS NULL;
 
+-- 任务终态原因（批七 A10，内部版 v0.12.72 取长）：收尾时把原因码落库，前端按原因
+-- 显示「人工停止/轮数上限/预算耗尽/到达截止」而不是统一「已超时」。空=历史数据
+-- （回退旧文案）。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS terminal_reason TEXT NOT NULL DEFAULT '';
+-- 从终态恢复续跑（reopen）的次数：观测口径，不做硬限制（批七 A11）。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+
 -- 自主推进的决策留痕：开启/关闭、停滞唤醒、deadline 延长、收尾抑制。
 -- task_id 用 TEXT 与 task_progress/intercept_pending 的约定一致（不做外键，
 -- 任务硬删除时由 DeleteTaskCascade 清理）。

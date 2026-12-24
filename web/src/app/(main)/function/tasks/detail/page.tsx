@@ -14,6 +14,7 @@ import {
   CircleAlertIcon,
   PauseIcon,
   PlayIcon,
+  PlayCircleIcon,
   RotateCcwIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -263,6 +264,8 @@ function TaskDetailInner() {
   const [archiving, setArchiving] = React.useState(false);
   const [restarting, setRestarting] = React.useState(false);
   const [restartOpen, setRestartOpen] = React.useState(false);
+  const [reopening, setReopening] = React.useState(false);
+  const [reopenOpen, setReopenOpen] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -426,6 +429,26 @@ function TaskDetailInner() {
       toast.error(tfNow("tasks.i335", "重新启动失败：{message}", { message: (e as Error).message }));
     } finally {
       setRestarting(false);
+    }
+  }
+
+  // 终态恢复续跑（批七 A11）：done/failed 保留全部成果继续跑（timeout 走 restartTask）。
+  async function reopenTask() {
+    if (!task || reopening) return;
+    setReopening(true);
+    try {
+      const result = await api.reopenTask(task.id);
+      toast.success(
+        result.queued
+          ? tfNow("tasks.reopenQueued", "任务 #{id} 已恢复续跑（并发已满，排队等待空位）", { id: task.id })
+          : tfNow("tasks.reopenOk", "任务 #{id} 已恢复续跑：成果全部保留，预算已重置", { id: task.id }),
+      );
+      setReopenOpen(false);
+      load();
+    } catch (e) {
+      toast.error(tfNow("tasks.reopenFail", "恢复失败：{message}", { message: (e as Error).message }));
+    } finally {
+      setReopening(false);
     }
   }
 
@@ -598,6 +621,40 @@ function TaskDetailInner() {
                   <AlertDialogAction disabled={restarting} onClick={() => void restartTask()}>
                     {restarting && <Spinner data-icon="inline-start" />}
                     {tfNow("tasks.i604", "确认重启")}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
+          {/* 终态恢复续跑（批七 A11）：done/failed 渲染；AlertDialog 二次确认。 */}
+          {(task.status === "done" || task.status === "failed") && (
+            <AlertDialog open={reopenOpen} onOpenChange={(next) => !reopening && setReopenOpen(next)}>
+              <AlertDialogTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={reopening}
+                  aria-label={tf("tasks.reopenAria", "恢复续跑任务 #{id}", { id: task.id })}
+                  title={tf("tasks.reopenTip", "恢复续跑：保留成果继续跑，仅重置预算")}
+                >
+                  <PlayCircleIcon data-icon="inline-start" />
+                  {t("tasks.reopen")}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{tf("tasks.reopenTitle", "恢复续跑任务 #{id}？", { id: task.id })}</AlertDialogTitle>
+                  <AlertDialogDescription className="[overflow-wrap:anywhere]">
+                    {tf("tasks.reopenDesc1", "保留该任务的全部事实、漏洞、资产与报告，仅重置超时与轮数预算后继续执行；会继续消耗模型额度。")}
+                    <br />
+                    {tf("tasks.reopenDesc2", "已收尾的意图不会自动复活，由规划者按需重新派发。若想清空重来，请删除后新建任务。")}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={reopening}>{tfNow("common.cancel", "取消")}</AlertDialogCancel>
+                  <AlertDialogAction disabled={reopening} onClick={() => void reopenTask()}>
+                    {reopening && <Spinner data-icon="inline-start" />}
+                    {reopening ? tf("tasks.reopenRunning", "恢复中") : tf("tasks.reopenConfirm", "恢复续跑")}
                   </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>

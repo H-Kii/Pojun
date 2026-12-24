@@ -350,6 +350,14 @@ func (e *Engine) settleTaskWithReason(ctx context.Context, t *Task, reason, deta
 	}
 	// ④ 等在跑 worker/planner drain(在跑 run 因夹逼的 MaxDuration 自行进收尾);
 	// 超过 grace 仍未清空 → 硬 cancel 该任务 exec ctx(settling-aware 分支正确归类)。
+	// 非超时收尾：在跑 worker 没有自己的收尾阶段可依靠，先让它们进入「只写回、然后
+	// 结束」（批七 A1，见 engine_settle.go）。必须排在 markSettling 之后：原因码已
+	// 登记，晚于这里启动的 work 由 runIntent 复查 settling 自行置位。
+	if wrapsRunningWorkers(reason) {
+		if n := e.beginWorkerWrapUp(t, reason); n > 0 {
+			log.Printf("[settle] task %s 已通知 %d 个在跑 worker 收尾写回", t.ID, n)
+		}
+	}
 	hardStop := time.Now().Add(settleDrainGrace)
 	for e.inflightCount(t.ID) > 0 {
 		if time.Now().After(hardStop) {
@@ -387,13 +395,14 @@ func (e *Engine) settleTaskWithReason(ctx context.Context, t *Task, reason, deta
 	// ⑥ 定终态(带守卫)：有目标时以数据库的达成情况为准（见 settleTerminalStatus）。
 	// 红队版 v0.6.31 下放：自动收尾（idle/coverage/轮数）与 goal_met 在目标未达成时
 	// 一律落 timeout，由界面显示「未完成·已停止」——旧的「自动收尾统一 done」正是
-	// 「只做了一部分却显示完成」的来源。
+	// 「只做了一部分却显示完成」的来源。原因码随终态落库（批七 A10）：前端按它把
+	// 「人工停止/轮数上限/预算耗尽」与真超时区分开。
 	metGoals, totalGoals := taskGoalProgress(t)
 	status := settleTerminalStatus(metGoals, totalGoals, reason, met)
 	if status == "timeout" && metGoals < totalGoals {
 		log.Printf("[settle] task %s 目标未全部达成(%d/%d)，终态记 timeout（未完成）而非 done", t.ID, metGoals, totalGoals)
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	won, err := e.m.SetTaskStatusGuardedReason(t.ID, status, reason)
 	switch {
 	case err != nil:
 		// 终态写库失败：清掉 settling 并重新登记，避免任务永久卡在收尾中。

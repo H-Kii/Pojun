@@ -23,6 +23,11 @@ export interface Task {
   autopilot?: boolean;
   // created_only=true 表示「仅创建」：暂停态落库但从未运行过（v0.4.136 重跑语义）。
   created_only?: boolean;
+  // terminal_reason 是收尾原因码（manual_finish/auto_rounds/budget/timeout…，批七 A10）：
+  // timeout 状态按它区分「人工停止/轮数上限/预算耗尽/到达截止」；空=历史数据。
+  terminal_reason?: string;
+  // reopen_count 从终态恢复续跑的次数（仅观测，批七 A11）。
+  reopen_count?: number;
   queued?: boolean;
   active?: boolean;
   in_flight?: number;

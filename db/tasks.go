@@ -21,7 +21,13 @@ type Task struct {
 	Goal          string     `json:"goal"`
 	ExplorationID int64      `json:"exploration_id"`
 	Status        string     `json:"status"`
-	Paused        bool       `json:"paused"`
+	// TerminalReason 是收尾原因码（manual_finish/auto_rounds/budget/timeout/goal_met…），
+	// 随终态一次写入、离开终态时清空（批七 A10）。前端按它区分「人工停止/轮数上限」
+	// 与真超时。
+	TerminalReason string `json:"terminal_reason,omitempty"`
+	// ReopenCount 统计从终态恢复续跑（reopen）的次数；仅观测，不硬限（批七 A11）。
+	ReopenCount int        `json:"reopen_count,omitempty"`
+	Paused      bool       `json:"paused"`
 	PeakHold      bool       `json:"peak_hold"`
 	Queued        bool       `json:"queued"`
 	QueuedAt      *time.Time `json:"queued_at,omitempty"`
@@ -360,12 +366,12 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auth_config::text,'null'), COALESCE(autopilot,false), COALESCE(autopilot_extensions,0), COALESCE(peak_hold,false)`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auth_config::text,'null'), COALESCE(autopilot,false), COALESCE(autopilot_extensions,0), COALESCE(peak_hold,false), COALESCE(terminal_reason,''), COALESCE(reopen_count,0)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var authRaw string
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &authRaw, &t.Autopilot, &t.AutopilotExtensions, &t.PeakHold); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &authRaw, &t.Autopilot, &t.AutopilotExtensions, &t.PeakHold, &t.TerminalReason, &t.ReopenCount); err != nil {
 		return nil, err
 	}
 	t.AuthConfig = ParseTaskAuth([]byte(authRaw))
@@ -531,9 +537,37 @@ func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
+       terminal_reason = CASE WHEN $1 IN ('done','failed','timeout') THEN terminal_reason ELSE '' END
  WHERE id = $2`, status, id)
 	return err
+}
+
+// validTerminalReasons 是允许写入 terminal_reason 的原因码集合。未知原因直接
+// 报错，防止把任意文本灌进这一列；空串=旧调用兼容（保持列为空，前端回退旧文案）。
+var validTerminalReasons = map[string]bool{
+	"timeout": true, "goal_met": true, "auto_rounds": true, "auto_idle": true,
+	"auto_coverage": true, "budget": true, "manual_finish": true,
+}
+
+// SetTerminalStatusGuardedWithReason 在落终态的同时记录收尾原因码（批七 A10）：
+// 未完成收尾（人工停止/轮数上限/预算耗尽）不再被统一显示成「已超时」。其余语义与
+// SetTerminalStatusGuarded 一致：只在非终态上写，第一个终态写者赢。
+func (d *DB) SetTerminalStatusGuardedWithReason(id int64, status, reason string) (won bool, err error) {
+	if reason != "" && !validTerminalReasons[reason] {
+		return false, fmt.Errorf("未知收尾原因码: %s", reason)
+	}
+	res, err := d.Exec(`
+UPDATE tasks
+   SET status = $1,
+       terminal_reason = $3,
+       completed_at = COALESCE(completed_at, now())
+ WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id, reason)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
@@ -541,16 +575,13 @@ UPDATE tasks
 // Returns won=false (no error) when another terminal status already stuck — the
 // caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
-	res, err := d.Exec(`
-UPDATE tasks
-   SET status = $1,
-       completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return d.SetTerminalStatusGuardedWithReason(id, status, "")
+}
+
+// IncrementReopenCount 记录一次「从终态恢复续跑」（reopen，批七 A11）。
+func (d *DB) IncrementReopenCount(id int64) error {
+	_, err := d.Exec(`UPDATE tasks SET reopen_count = reopen_count + 1 WHERE id = $1`, id)
+	return err
 }
 
 // StampFirstRun records a task's first-real-run moment and computes its absolute

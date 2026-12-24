@@ -147,12 +147,22 @@ export function taskStatusLabel(task: {
   status: string;
   goals_met?: number;
   goals_total?: number;
+  terminal_reason?: string;
 }): string | undefined {
-  if (task.status === "timeout" && (task.goals_total ?? 0) > 0 && (task.goals_met ?? 0) < (task.goals_total ?? 0)) {
-    return tfNow("status.task.unmetGoals", `未完成·已停止（${task.goals_met}/${task.goals_total} 目标）`, {
-      met: task.goals_met,
-      total: task.goals_total,
-    });
+  if (task.status === "timeout") {
+    // 终态原因码（批七 A10）：人工停止/轮数上限/预算耗尽不是「超时」，按原因显示，
+    // 不再把所有未完成收尾统一打成「已超时」。缺键/历史数据回退「未完成」口径。
+    const reason = (task.terminal_reason ?? "").trim();
+    if (reason) {
+      const label = tfNow(`status.task.reason.${reason}`, "");
+      if (label) return label;
+    }
+    if ((task.goals_total ?? 0) > 0 && (task.goals_met ?? 0) < (task.goals_total ?? 0)) {
+      return tfNow("status.task.unmetGoals", `未完成·已停止（${task.goals_met}/${task.goals_total} 目标）`, {
+        met: task.goals_met,
+        total: task.goals_total,
+      });
+    }
   }
   return undefined;
 }

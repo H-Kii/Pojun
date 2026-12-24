@@ -93,12 +93,26 @@ func resolveWrapupTurns(agentKey string) int {
 // turn budget are admin-editable per agent; disabled tools are code-owned policy so
 // a user can't edit away the "stop probing" guardrail. Resolved fresh each run
 // (reads DB live), so edits apply on the next run without a restart.
+// settlementFileWriteTools 在收尾阶段保留（批七 A1，内部版 v0.12.71 取长）：它们
+// 只把交付物（报告、PoC、笔记）写进任务目录，受 guard 路径作用域约束，不执行代码
+// 也不触目标。没有它们，模型只能把整段报告塞进 record_fact，或者反复重读上下文里
+// 已被清掉的片段（内部版任务 #110 的报告补写意图 59 次读取里 44 次是重读）。
+// Bash/NotebookEdit 不在其中。
+var settlementFileWriteTools = map[string]bool{
+	"Write":     true,
+	"Edit":      true,
+	"MultiEdit": true,
+}
+
 // settlementDisabledTools 返回收尾阶段要隐藏的工具：只藏 Bash 不够——job_start、
 // http_request、session_login、listener_*、payment_* 等都能绕过 Bash 继续执行/打目标，
 // 收尾预算会被新探测吃掉，真正的 record_fact/report_finding 写不完。
 func settlementDisabledTools() []string {
 	out := make([]string, 0, len(localExecToolNames)+12)
 	for name := range localExecToolNames {
+		if settlementFileWriteTools[name] {
+			continue
+		}
 		out = append(out, name)
 	}
 	out = append(out,

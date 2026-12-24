@@ -41,8 +41,14 @@ var (
 		"后端启动时根据数据库中持久化的状态恢复了任务暂停。本次运行被取消；正常情况下恢复阶段没有正在运行的 Agent")
 	AbortGoalMet = cause("goal_met", "规划者判定任务目标已达成",
 		"规划者判定任务目标已达成并将任务置为 done，随后取消仍在运行的 Worker；这些意图会标记为 stopped，而不是失败")
-	AbortSettleDrainTimeout = cause("settle_drain_timeout", "任务超时收尾的等待时间已用尽",
-		"任务到达 timeout 后等待正在运行的 Worker 优雅收尾，但 90 秒 drain 宽限仍不足，因此执行硬取消；意图会标记为 exhausted，收尾阶段已经写入的事实和资产会保留")
+	AbortSettleDrainTimeout = cause("settle_drain_timeout", "任务收尾的等待时间已用尽",
+		"任务收尾时等待正在运行的 Worker 优雅收场，但 drain 宽限（5 分钟）仍不足，因此执行硬取消；意图会标记为 exhausted，收尾阶段已经写入的事实和资产会保留")
+	// AbortTaskSettled（内部版 v0.12.71 取长，批七 A1）：任务因轮数/预算/人工结束而
+	// 收尾，平台已要求本意图「只写回、然后结束」；它在收尾窗口内仍不结束（反复尝试
+	// 新探测或一直读不写回），于是被提前取消。已写回的内容全部保留，意图记为
+	// exhausted(task_settled)。
+	AbortTaskSettled = cause("task_settled", "任务已收尾，本意图被结束",
+		"任务进入收尾（达到最大规划轮数/预算用尽/人工结束），平台先要求本意图把已确认的结论写回；收尾窗口内它仍未结束，因此取消运行。已写入的事实、资产、漏洞与证据全部保留")
 
 	// Per-work context.
 	AbortIdleStop = cause("idle_stop", "无增量自动收场",
@@ -65,6 +71,13 @@ var (
 		"用户暂停任务时，正在运行的主 Agent 对话也被同步取消。已经产生的活动记录会保留；恢复任务后不会自动重放本轮消息")
 	AbortChatTurnFinished = cause("chat_turn_finished", "本轮对话已正常结束并释放 context",
 		"本轮对话已正常结束，服务端正在释放该轮 context 资源。这不是运行中断；若它出现在中断消息中，说明取消与收场事件发生了竞态")
+	// AbortChatLoopGuard（批七 A12，内部版 v0.12.74 取长）：聊天会话里同一工具被
+	// 近乎相同的参数连续调用达到硬阈值（典型：create_custom_tool 创建成功但本轮
+	// 工具清单已固定，模型调用不到便误判失败反复重建——内部版任务 #111 实测 41 轮
+	// 烧 113.8 万 input token）。平台中止本轮会话止损；活动记录保留，用户重新发
+	// 消息即可继续。
+	AbortChatLoopGuard = cause("chat_loop_guard", "平台检测到重复循环，中止了本轮对话",
+		"同一工具被以几乎相同的参数连续调用多次（或同一确定性错误反复出现），平台已中止本轮对话以避免继续消耗额度。已产生的活动记录全部保留；这不是故障——请换一种方法、换参数，或向用户补充说明卡点后重新开始")
 
 	// Process-level and per-run hard backstop.
 	AbortShutdown = cause("shutdown", "后端进程正在关闭",

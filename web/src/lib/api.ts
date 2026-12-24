@@ -532,6 +532,13 @@ export const api = {
       `/tasks/${encodeURIComponent(id)}/restart`,
       {},
     ),
+  // 终态恢复续跑（批七 A11）：done/failed/timeout 均可，保留全部事实/漏洞/资产/报告，
+  // 仅重置超时与轮数预算后继续执行。与 rerun（清空重来）互补；必须 confirm=true
+  // （前端二次确认后传）。
+  reopenTask: (id: string) =>
+    post<{ ok: boolean; status: string; queued: boolean }>(`/tasks/${encodeURIComponent(id)}/reopen`, {
+      confirm: true,
+    }),
   setTaskAutopilot: (id: string, enabled: boolean, resume: boolean) =>
     post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${id}/autopilot`, {
       enabled,

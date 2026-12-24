@@ -40,7 +40,12 @@ type TaskDTO struct {
 	Description   string `json:"description"`
 	Goal          string `json:"goal"`
 	Status        string `json:"status"` // created | running | paused | done | failed
-	CreatedAt     string `json:"created_at"`
+	// TerminalReason 是收尾原因码：timeout 状态按它区分「人工停止/轮数上限/预算
+	// 耗尽/到达截止」，空=历史数据回退旧文案（批七 A10）。
+	TerminalReason string `json:"terminal_reason,omitempty"`
+	// ReopenCount 是从终态恢复续跑（reopen）的次数（仅观测，批七 A11）。
+	ReopenCount int    `json:"reopen_count"`
+	CreatedAt   string `json:"created_at"`
 	CreatedUnix   int64  `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
 	CompletedAt   string `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
 	CompletedUnix int64  `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
@@ -130,6 +135,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		Description:   t.Description,
 		Goal:          t.Goal,
 		Status:        status,
+		TerminalReason: lifecycle.TerminalReason,
+		ReopenCount:    lifecycle.ReopenCount,
 		CreatedAt:     rfc3339(time.Unix(t.CreatedAt, 0)),
 		CreatedUnix:   t.CreatedAt,
 		CompletedAt:   completedRFC(lifecycle.CompletedAt),

@@ -31,6 +31,7 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlayCircleIcon,
   PlayIcon,
   PlusIcon,
   RotateCcwIcon,
@@ -802,6 +803,27 @@ export default function TasksPage() {
     [load],
   );
 
+  // reopenTask 终态恢复续跑（批七 A11）：保留全部成果、只重置预算继续跑。
+  // 覆盖 done/failed（timeout 走 restartTask）；重复点击由后端守卫兜底（非终态 409）。
+  const reopenTask = React.useCallback(
+    async (task: Task) => {
+      try {
+        const result = await api.reopenTask(task.id);
+        if (result.queued) {
+          toast.success(tfNow("tasks.reopenQueued", "任务 #{id} 已恢复续跑（并发已满，排队等待空位）", { id: task.id }));
+        } else {
+          toast.success(tfNow("tasks.reopenOk", "任务 #{id} 已恢复续跑：成果全部保留，预算已重置", { id: task.id }));
+        }
+      } catch (e) {
+        toast.error(tfNow("tasks.reopenFail", "恢复失败：{message}", { message: (e as Error).message }));
+      } finally {
+        lastRef.current = "";
+        load();
+      }
+    },
+    [load],
+  );
+
   const toggleTaskPinned = React.useCallback(
     async (task: Task) => {
       const pinned = taskIsPinned(task);
@@ -1289,6 +1311,7 @@ export default function TasksPage() {
                         onDelete={deleteTask}
                         onControl={controlTask}
                         onRestart={restartTask}
+                        onReopen={reopenTask}
                         onRename={renameTask}
                         onTogglePinned={toggleTaskPinned}
                         onArchive={queueTaskArchive}
@@ -1376,6 +1399,7 @@ export default function TasksPage() {
                           onDelete={deleteTask}
                           onControl={controlTask}
                           onRestart={restartTask}
+                          onReopen={reopenTask}
                           onRename={renameTask}
                           onTogglePinned={toggleTaskPinned}
                           onArchive={queueTaskArchive}
@@ -1562,6 +1586,7 @@ const TaskRow = React.memo(function TaskRow({
   onDelete,
   onControl,
   onRestart,
+  onReopen,
   onRename,
   onTogglePinned,
   onArchive,
@@ -1573,6 +1598,7 @@ const TaskRow = React.memo(function TaskRow({
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRestart: (id: string) => Promise<void>;
+  onReopen: (task: Task) => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
   onArchive: (task: Task) => Promise<void>;
@@ -1746,6 +1772,12 @@ const TaskRow = React.memo(function TaskRow({
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
           {task.status === "timeout" && <TaskRestartAction task={task} onRestart={onRestart} />}
+        {(task.status === "done" || task.status === "failed") && (
+          <TaskReopenAction task={task} onReopen={onReopen} />
+        )}
+          {(task.status === "done" || task.status === "failed") && (
+            <TaskReopenAction task={task} onReopen={onReopen} />
+          )}
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
           <TaskArchiveAction task={task} onArchive={onArchive} />
           <DeleteTaskDialog task={task} onDelete={onDelete} />
@@ -1764,6 +1796,7 @@ function TaskMobileCard({
   onDelete,
   onControl,
   onRestart,
+  onReopen,
   onRename,
   onTogglePinned,
   onArchive,
@@ -1775,6 +1808,7 @@ function TaskMobileCard({
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRestart: (id: string) => Promise<void>;
+  onReopen: (task: Task) => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
   onArchive: (task: Task) => Promise<void>;
@@ -1882,6 +1916,58 @@ function TaskMobileCard({
         <DeleteTaskDialog task={task} onDelete={onDelete} />
       </div>
     </div>
+  );
+}
+
+// TaskReopenAction 是终态任务的「恢复续跑」入口（批七 A11）：done/failed 任务保留
+// 全部事实/漏洞/资产/报告，仅重置超时与轮数预算后继续执行（timeout 走 restartTask）。
+// 会继续消耗模型额度，AlertDialog 二次确认；已收尾的意图不自动复活，由规划者重派。
+function TaskReopenAction({ task, onReopen }: { task: Task; onReopen: (task: Task) => Promise<void> }) {
+  const [open, setOpen] = React.useState(false);
+  const [pending, setPending] = React.useState(false);
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => !pending && setOpen(next)}>
+      <AlertDialogTrigger asChild>
+        <Button
+          size="icon"
+          variant="ghost"
+          disabled={pending}
+          aria-label={tfNow("tasks.reopenAria", "恢复续跑任务 #{id}", { id: task.id })}
+          title={tfNow("tasks.reopenTip", "恢复续跑：保留成果继续跑，仅重置预算")}
+        >
+          <PlayCircleIcon />
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{tfNow("tasks.reopenTitle", "恢复续跑任务 #{id}？", { id: task.id })}</AlertDialogTitle>
+          <AlertDialogDescription className="[overflow-wrap:anywhere]">
+            {tfNow("tasks.reopenDesc1", "保留该任务的全部事实、漏洞、资产与报告，仅重置超时与轮数预算后继续执行；会继续消耗模型额度。")}
+            <br />
+            {tfNow("tasks.reopenDesc2", "已收尾的意图不会自动复活，由规划者按需重新派发。若想清空重来，请删除后新建任务。")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>{tfNow("common.cancel", "取消")}</AlertDialogCancel>
+          <AlertDialogAction
+            disabled={pending}
+            onClick={async (event) => {
+              event.preventDefault();
+              setPending(true);
+              try {
+                await onReopen(task);
+                setOpen(false);
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            {pending && <Spinner data-icon="inline-start" />}
+            {pending ? tfNow("tasks.reopenRunning", "恢复中") : tfNow("tasks.reopenConfirm", "恢复续跑")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 

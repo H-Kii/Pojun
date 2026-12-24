@@ -70,6 +70,10 @@ type Task struct {
 	SourceTaskIDs      []int64 `json:"source_task_ids,omitempty"`
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
+	// TerminalReason 是终态收尾原因码（批七 A10，随 SetTerminalStatusGuardedWithReason
+	// 一次写入）；ReopenCount 是从终态恢复续跑的次数（批七 A11）。都经 lifecycle 镜像读写。
+	TerminalReason string `json:"terminal_reason,omitempty"`
+	ReopenCount    int    `json:"reopen_count,omitempty"`
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
@@ -168,6 +172,8 @@ type taskLifecycleState struct {
 	Name          string
 	PinnedAt      int64
 	Status        string
+	TerminalReason string // 终态收尾原因码（批七 A10）；非终态恒为空
+	ReopenCount    int    // 从终态恢复续跑次数（批七 A11）；仅观测
 	Paused        bool
 	PeakHold      bool
 	Queued        bool
@@ -196,6 +202,8 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		Name:          t.Name,
 		PinnedAt:      t.PinnedAt,
 		Status:        t.Status,
+		TerminalReason: t.TerminalReason,
+		ReopenCount:    t.ReopenCount,
 		Paused:        t.Paused,
 		Queued:        t.Queued,
 		QueuedAt:      t.QueuedAt,
@@ -220,6 +228,8 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
+	t.TerminalReason = state.TerminalReason
+	t.ReopenCount = state.ReopenCount
 	t.Paused = state.Paused
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
@@ -1730,6 +1740,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
+		TerminalReason: pt.TerminalReason, ReopenCount: pt.ReopenCount,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID,
 		LLMChainRevision: pt.LLMChainRevision,
@@ -2333,13 +2344,19 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
+	return m.SetTaskStatusGuardedReason(id, status, "")
+}
+
+// SetTaskStatusGuardedReason 是带收尾原因码的终态写入（批七 A10）：reason 随终态
+// 一次落库（terminal_reason 列），内存镜像同步；won=false 时不覆盖既有终态原因。
+func (m *Manager) SetTaskStatusGuardedReason(id, status, reason string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false, err
 	}
-	won, err = m.pg.SetTerminalStatusGuarded(n, status)
+	won, err = m.pg.SetTerminalStatusGuardedWithReason(n, status, reason)
 	if err != nil || !won {
 		return won, err
 	}
@@ -2347,6 +2364,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			if reason != "" || !pgdb.IsTerminal(status) {
+				state.TerminalReason = reason
+			}
 			if state.CompletedAt == 0 {
 				state.CompletedAt = time.Now().Unix()
 			}
