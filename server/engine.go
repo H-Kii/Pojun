@@ -197,6 +197,21 @@ type workExecution struct {
 	done   chan error
 	action string // user action: pause | cancel
 	taskID string // owning task (constraint steering: SteerTaskWorkers broadcast)
+	// wrapUp 是任务收尾闸门（批七 A1，见 engine_settle.go）：runIntent 建好钩子后
+	// 登记，收尾时置位，让这条 work 从下一次工具调用起只写回/落盘。登记（worker
+	// 协程）与置位（收尾协程）并发，登记还可能晚于置位——晚登记的一方由 runIntent
+	// 复查 settling 状态补置位，所以用原子指针而不是在锁外读写字段。
+	wrapUp atomic.Pointer[atomic.Bool]
+}
+
+// setWrapUpFlag 登记这条 work 的收尾闸门开关（runIntent 调用）。
+func (w *workExecution) setWrapUpFlag(flag *atomic.Bool) { w.wrapUp.Store(flag) }
+
+// beginWrapUp 置位收尾闸门；开关还没登记时是 no-op（由 runIntent 复查补置位）。
+func (w *workExecution) beginWrapUp() {
+	if flag := w.wrapUp.Load(); flag != nil {
+		flag.Store(true)
+	}
 }
 
 // EngineTaskSnapshot 是诊断包用的引擎运行态快照（只读，不读 DB、不发请求）。
@@ -795,6 +810,14 @@ type steerHooks struct {
 	budgetHard    *atomic.Bool
 	budgetLimit   int64
 	budgetMinutes int
+	// 任务收尾闸门（批七 A1，见 engine_settle.go）：settleHard 置位后只放行写回/
+	// 落盘/只读工具；settleBlocked/settleTools 统计收尾期被拦与全部工具调用，越界
+	// （模型无视指令）时经 abortSettle 取消本 work。nil = 未接入闸门。
+	settleHard    *atomic.Bool
+	settleBlocked *atomic.Int64
+	settleTools   *atomic.Int64
+	settleAborted *atomic.Bool
+	abortSettle   func(error)
 }
 
 // 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
@@ -849,6 +872,12 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 		return true, "【规划者实时纠偏】" + msg +
 			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
 	}
+	// 任务收尾闸门（批七 A1，见 engine_settle.go）：排在纠偏投递之后——收尾开始时
+	// 入队的收尾指令先随下一次非写回工具调用送达；之后命令/探测类工具一律拦截，
+	// 写回/落盘/只读放行。模型无视指令（反复试探或一直读不写回）时有界取消。
+	if h.settleHard != nil && h.settleHard.Load() {
+		return h.settleGate(name, name)
+	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
 	}
@@ -877,6 +906,11 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
 	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
 	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+		return prevent, blocking, msg
+	}
+	// 任务收尾中（批七 A1）：模型想停就让它停——续跑会把「已经写完、准备结束」的
+	// worker 再推回去调工具，白烧收尾窗口。
+	if h.settleHard != nil && h.settleHard.Load() {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -1376,8 +1410,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// 事后无法区分「任务为什么结束」。补一条，与 [settle] 日志对齐。
 				log.Printf("[goalless] task %s 目标全达成且 frontier 已抽干，收尾落 done", t.ID)
 				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
-				// pause/delete/超时收尾的状态转换。
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+				// pause/delete/超时收尾的状态转换。原因码 goal_met（批七 A10）。
+				if won, err := e.m.SetTaskStatusGuardedReason(t.ID, "done", "goal_met"); err != nil {
 					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
 				} else if won {
 					// 落 done 也是终态：后台作业（job_start 起的长扫描）不该在授权窗口
@@ -1704,6 +1738,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if budgetCfg.HardMode {
 		hooks.budgetHard, hooks.budgetLimit, hooks.budgetMinutes = budgetHard, budgetCfg.Tokens, budgetCfg.Minutes
 	}
+	// 任务收尾闸门（批七 A1，见 engine_settle.go）：登记到本 work。本 work 晚于收尾
+	// 启动时（收尾的 beginWorkerWrapUp 还登记不到它）立即置位，否则它会带着完整能力
+	// 跑完整段 drain 宽限。
+	settleHard := &atomic.Bool{}
+	hooks.settleHard, hooks.settleBlocked, hooks.settleTools = settleHard, &atomic.Int64{}, &atomic.Int64{}
+	hooks.settleAborted, hooks.abortSettle = &atomic.Bool{}, workCancel
+	e.armWorkWrapUp(iid, settleHard, e.isSettling(t.ID) && wrapsRunningWorkers(e.settleReason(t.ID)))
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
@@ -1797,15 +1838,33 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		return true
 	}
-	// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
-	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
-	if ectx.Err() != nil && e.isSettling(t.ID) {
+	// 任务收尾闸门取消了本 run（批七 A1：收尾窗口内仍不结束，反复试探或一直读不
+	// 写回）→ exhausted(task_settled)。不是 killed（规划者主动终止）、也不是 blocked：
+	// 方向是被任务收尾截断的，已写回内容保留。
+	var settledAbort *agent.AbortCause
+	if ectx.Err() != nil && errors.As(context.Cause(ectx), &settledAbort) && settledAbort.Code == agent.AbortTaskSettled.Code {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s 意图 #%d 收尾取消状态落库失败（安排后台重试）: %v", name, t.ID, intent.ID, err)
+			e.retryIntentTerminalAsync(t.Store, intent.ID, "exhausted", db.IntentStopTaskSettled, t.Notify)
 		} else {
-			_ = t.Store.SetIntentStopReason(intent.ID, db.IntentStopTaskTimeout)
+			_ = t.Store.SetIntentStopReason(intent.ID, db.IntentStopTaskSettled)
 		}
-		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
+		log.Printf("[worker %s] task %s 意图 #%d 收尾窗口内未自行结束，已取消(exhausted/task_settled)，写回 %s", name, t.ID, intent.ID, wrote)
+		e.touch(t.ID)
+		t.Notify()
+		return true
+	}
+	// 任务收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
+	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。原因码按收尾
+	// 原因区分：超时收尾是 task_timeout，轮数/预算/人工收尾是 task_settled（批七 A1）。
+	if ectx.Err() != nil && e.isSettling(t.ID) {
+		stopReason := settleStopReason(e.settleReason(t.ID))
+		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 收尾状态落库失败: %v", name, t.ID, intent.ID, err)
+		} else {
+			_ = t.Store.SetIntentStopReason(intent.ID, stopReason)
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 因任务收尾结束(exhausted/%s)，写回 %s", name, t.ID, intent.ID, stopReason, wrote)
 		e.touch(t.ID)
 		return true
 	}
@@ -1893,7 +1952,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	case err != nil:
 		state = "blocked"
 		stopReason = db.IntentStopError
-		if isTaskLLMChainExhausted(err) {
+		// 批七 A5：只有「真实的额度/鉴权耗尽」才写 llm_quota_exhausted——链耗尽
+		// 也可能是本轮传输/流超时把链恰好走完，写真实原因码不再误导排查方向。
+		if isTaskLLMQuotaExhausted(err) {
 			stopReason = db.IntentBlockedLLMQuota
 		}
 		stopReason = stopReason + ": " + truncateStopReason(err.Error())
@@ -1906,7 +1967,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		stopReason = db.IntentStopTimeout
 		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
 	}
-	if state == "blocked" && isTaskLLMChainExhausted(err) {
+	if state == "blocked" && isTaskLLMQuotaExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {

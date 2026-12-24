@@ -1,6 +1,7 @@
 package server
 
 import (
+	"regexp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,11 @@ type taskLLMRuntime struct {
 type taskLLMError struct {
 	taskID         string
 	chainExhausted bool
+	// quotaExhausted 区分「显式任务链确实全部额度/鉴权耗尽」与「链耗尽仅因
+	// 本轮传输/流超时等瞬时故障」（批七 A5，内部版 v0.12.71 取长）。engine 只有在
+	// quotaExhausted 时才写 blocked_reason=llm_quota_exhausted；瞬时故障保留真实
+	// 原因码——否则流超时会误标成额度耗尽，还进 manager 的自动重开名单。
+	quotaExhausted bool
 	cause          error
 }
 
@@ -87,6 +93,39 @@ func isTaskLLMRuntimeError(err error) bool {
 func isTaskLLMChainExhausted(err error) bool {
 	var target *taskLLMError
 	return errors.As(err, &target) && target.chainExhausted
+}
+
+// isTaskLLMQuotaExhausted 报告链耗尽是否为真实的额度/鉴权类耗尽（相对于一轮
+// 传输/流超时恰好把链走完的瞬时耗尽）（批七 A5）。
+func isTaskLLMQuotaExhausted(err error) bool {
+	var target *taskLLMError
+	return errors.As(err, &target) && target.chainExhausted && target.quotaExhausted
+}
+
+// taskChainStatusRe 从归一后的错误文本里抓 HTTP 状态码（provider 层格式
+// "status 429: ..."）。
+var taskChainStatusRe = regexp.MustCompile(`status (\d{3})`)
+
+// shouldPermanentlyExhaustProfile 判断失败是否属于「不换配置就不会自愈」的
+// 确定性故障：额度/余额耗尽、鉴权失败（401/403）、模型或端点不存在（404）、
+// 支付要求（402）。这些标记为 quota_exhausted 后不再回到链上，避免每次调用都
+// 先撞一次坏配置；用户改链（ReplaceTaskLLMProfiles）会重置状态。
+func shouldPermanentlyExhaustProfile(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isQuotaExhaustedError(err) {
+		return true
+	}
+	code := 0
+	if m := taskChainStatusRe.FindStringSubmatch(err.Error()); m != nil {
+		code, _ = strconv.Atoi(m[1])
+	}
+	switch code {
+	case 401, 402, 403, 404:
+		return true
+	}
+	return false
 }
 
 // isQuotaExhaustedError is intentionally strict. A generic 429, auth error,
@@ -155,7 +194,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	}
 	if len(pt.LLMProfileIDs) > 0 {
 		if pt.ActiveLLMProfileID == nil {
-			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
+			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, quotaExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
 		// Resolve this role's effort for the active profile: a failover to another
@@ -405,7 +444,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			hooks.transition(selection, transition, callErr)
 		}
 		if !transition.Stale && transition.NextProfileID == nil {
-			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
+			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, quotaExhausted: shouldPermanentlyExhaustProfile(callErr), cause: callErr}
 		}
 		// 没有任何输出交付给调用方,换下一个 profile 重放同一逻辑请求是安全的。
 	}
@@ -539,7 +578,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				hooks.transition(selection, transition, streamErr)
 			}
 			if committed || (!transition.Stale && transition.NextProfileID == nil) {
-				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
+				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, quotaExhausted: shouldPermanentlyExhaustProfile(streamErr), cause: streamErr})
 				return
 			}
 			// No event reached the caller, so replaying the same logical request on

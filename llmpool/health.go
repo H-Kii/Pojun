@@ -136,6 +136,23 @@ func (r *Registry) Pass(id int64) {
 // transient one (429 / 5xx / network) that needs softTripAfter in a row. Returns
 // true when this call is what opened the breaker, so the caller can log it once.
 func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
+
+	return r.TripUntil(id, errMsg, hard, time.Time{})
+}
+
+// TripUntil is Trip with the upstream-reported quota reset time (see QuotaResetAt).
+// A reset time at least quotaWindowMin away makes this a deterministic failure —
+// the breaker opens on the spot and stays open until the quota actually resets,
+// never shorter than the ordinary cooling-off ladder. A zero, stale or very
+// short until keeps Trip's soft/hard semantics (it only lengthens a cooldown
+// that the ladder already opened).
+func (r *Registry) TripUntil(id int64, errMsg string, hard bool, until time.Time) (tripped bool) {
+	now := time.Now()
+	// 重置时间至少 quotaWindowMin 之外 = 确定性失败（套餐窗口额度）：不等软阈值，
+	// 直接熔断并保持到重置（见下面的 openUntil 拉长）。
+	if until.Sub(now) >= quotaWindowMin {
+		hard = true
+	}
 	r.mu.Lock()
 	st := r.m[id]
 	if st == nil {
@@ -144,11 +161,15 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	}
 	st.Fails++
 	st.LastError = errMsg
-	st.LastAt = time.Now()
+	st.LastAt = now
 	softTrip := r.tripAfter()
 	if hard || (softTrip > 0 && st.Fails >= softTrip) {
 		st.Trips++
-		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
+		openUntil := now.Add(r.coolFor(st.Trips))
+		if hint := until.Add(quotaResetMargin); hint.After(openUntil) {
+			openUntil = hint
+		}
+		st.OpenUntil = openUntil
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}

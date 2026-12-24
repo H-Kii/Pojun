@@ -3,13 +3,13 @@ package llmpool
 import (
 	"context"
 	"errors"
-	"fmt"
 	"iter"
 	"log"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -85,6 +85,14 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 		var lastErr error
 		for i, m := range order {
 			emitted := false
+			// Buffer non-committing events (message start, thinking deltas, etc.)
+			// until the first text delta / tool call is produced. If the provider
+			// then stalls (idle timeout) or resets before anything was committed,
+			// the next member can safely replay the request; previously the first
+			// lifecycle event marked emitted=true and blocked pool failover, leaving
+			// task_llm to retry the same broken account repeatedly.（批七 A7，
+			// 内部版 v0.12.71 取长；提交判定与 server.streamEventCommitsOutput 同一规则。）
+			var pending []llm.StreamEvent
 			var failed error
 			for ev, err := range m.Prov.Stream(ctx, req) {
 				if err != nil && !emitted && shouldFailover(ctx, err) {
@@ -96,24 +104,41 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 					// 转移，但失败事实不能丢，否则坏节点永远攒不起 trip 计数。
 					// 只记 failover-eligible 的失败：ctx 取消是调用方停读，不是
 					// provider 之过；确定性 4xx 与转移路径同样不计。
-					if shouldFailover(ctx, err) && p.health.Trip(m.ID, trimErr(err), isHardFailure(err)) {
+					if shouldFailover(ctx, err) && p.trip(m, err) {
 						log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
 					}
 					_ = yield(ev, err) // 终态错误交付调用方收尾
 					return
 				}
-				emitted = true
+				if !streamEventCommitsOutput(ev) {
+					pending = append(pending, ev)
+					continue
+				}
+				if !emitted {
+					for _, buffered := range pending {
+						if !yield(buffered, nil) {
+							return
+						}
+					}
+					pending = nil
+					emitted = true
+				}
 				if !yield(ev, err) {
 					return // caller stopped consuming (cancel / early exit)
 				}
 			}
 			if failed == nil {
+				// Flush buffered lifecycle/thinking events on clean completion.
+				for _, buffered := range pending {
+					if !yield(buffered, nil) {
+						return
+					}
+				}
 				p.health.Pass(m.ID) // completed cleanly（中流失败走上面的 Trip，不清零）
 				return
 			}
 			lastErr = failed
-			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
+			if p.trip(m, failed) {
 				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
 			}
 			if i+1 < len(order) {
@@ -126,7 +151,23 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			lastErr = ErrExhausted
 		}
 		log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-		yield(llm.StreamEvent{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr))
+		yield(llm.StreamEvent{}, exhaustedError(lastErr))
+	}
+}
+
+// streamEventCommitsOutput mirrors server.streamEventCommitsOutput: thinking /
+// lifecycle events are buffered until a visible text delta or tool-using output
+// commits the response. Keeping the same rule here makes pool failover safe for
+// errors that happen after an SSE stream has started but before any user-visible
+// content was delivered.
+func streamEventCommitsOutput(event llm.StreamEvent) bool {
+	switch event.Type {
+	case llm.SETextDelta, llm.SEToolInputJSON:
+		return event.Text != ""
+	case llm.SEToolUseStart, llm.SEMessageDelta, llm.SEMessageStop:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -151,8 +192,7 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
-		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
+		if p.trip(m, err) {
 			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
 		}
 		if i+1 < len(order) {
@@ -165,7 +205,7 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 		lastErr = ErrExhausted
 	}
 	log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+	return llm.Message{}, "", llm.Usage{}, exhaustedError(lastErr)
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window
@@ -254,6 +294,43 @@ func shouldFailover(ctx context.Context, err error) bool {
 		return true
 	}
 	return false
+}
+
+// ExhaustedError is what the pool returns when every member failed: it matches
+// ErrExhausted under errors.Is and unwraps to the LAST member's error, so a
+// caller can tell a quota exhaustion (plan usage window, 401/402) from a merely
+// transient one (rate limit, 5xx, transport) without parsing the message.
+// The text is unchanged from the historical "%w：%v" form. A zero value (no
+// preserved cause) formats and matches like a bare ErrExhausted.
+type ExhaustedError struct {
+	Last error
+}
+
+func (e *ExhaustedError) Error() string {
+	if e.Last == nil {
+		return ErrExhausted.Error()
+	}
+	return ErrExhausted.Error() + "：" + e.Last.Error()
+}
+
+func (e *ExhaustedError) Is(target error) bool { return target == ErrExhausted }
+
+func (e *ExhaustedError) Unwrap() error { return e.Last }
+
+func exhaustedError(last error) error {
+	if last == nil {
+		return ErrExhausted
+	}
+	return &ExhaustedError{Last: last}
+}
+
+// trip records one member failure on the shared breaker. Besides the status-based
+// hard/soft rule it honours an upstream quota reset time in the error text: a
+// plan usage window (5h / weekly / monthly) opens the breaker until the quota
+// resets instead of re-probing every 1/5/30 minutes (see quota_window.go).
+func (p *Pool) trip(m *Member, err error) bool {
+	return p.health.TripUntil(m.ID, trimErr(err), isHardFailure(err) || isPlanUsageWindow(err, time.Now()),
+		QuotaResetAt(err.Error(), time.Now()))
 }
 
 // isHardFailure reports whether the failure is deterministic (the profile will
