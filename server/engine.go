@@ -1641,6 +1641,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			inner(a)
 		}
 	}
+	// 回合提醒（内部版 v0.12.71 取长，批七 A2）：即使 relentless 关了 token/分钟软预算，
+	// maxTurns 仍是 SDK 的硬收尾边界——中途连续零写回 → 提醒「先写回再继续」，
+	// 临近上限（约 92%）才提醒收尾。详见 turnBudgetWatcher。
+	if worker != nil {
+		if tw := turnBudgetWatcher(worker.MaxTurns(), func(msg string) error {
+			return e.SteerWork(iid, msg)
+		}, label); tw != nil {
+			inner := emit
+			emit = func(a db.Activity) {
+				tw(a)
+				inner(a)
+			}
+		}
+	}
 	// 证据回验台账 + 注入告警（v0.4.29，P0b #2/#4）：tool_result 的 Detail 就是模型
 	// 实际看到的回显文本（已过 SDK 落盘截断）——台账收集它供 report_finding 逐字核对；
 	// 命中高精度注入特征时经 steer 通道在下一次工具调用前提醒「当数据不当指令」。

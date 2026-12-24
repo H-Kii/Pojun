@@ -8,17 +8,18 @@ import (
 // 意图维度（v0.7.0）：用于「同资产×同手法零产出」的确定性去重。
 // planner 可以显式给 dimension，也可以由 summary 推断；两者都归一到这里。
 const (
-	dimRecon      = "recon"
-	dimAuthz      = "authz"
-	dimInjection  = "injection"
-	dimUpload     = "upload"
-	dimSSRF       = "ssrf"
-	dimRCE        = "rce"
-	dimCredReuse  = "cred-reuse"
-	dimDataExport = "data-export"
-	dimPayment    = "payment"
-	dimPrivesc    = "privesc"
-	dimLateral    = "lateral"
+	dimRecon       = "recon"
+	dimAuthz       = "authz"
+	dimInjection   = "injection"
+	dimUpload      = "upload"
+	dimSSRF        = "ssrf"
+	dimRCE         = "rce"
+	dimCredReuse   = "cred-reuse"
+	dimDataExport  = "data-export"
+	dimPayment     = "payment"
+	dimPrivesc     = "privesc"
+	dimLateral     = "lateral"
+	dimPersistence = "persistence"
 )
 
 var dimensionAliases = map[string]string{
@@ -33,24 +34,33 @@ var dimensionAliases = map[string]string{
 	"payment": "payment", "pay": "payment", "支付": "payment", "资金": "payment", "订单": "payment",
 	"privesc": "privesc", "privilege": "privesc", "提权": "privesc",
 	"lateral": "lateral", "横向": "lateral",
+	"persistence": "persistence", "persist": "persistence", "持久化": "persistence", "权限维持": "persistence", "后门": "persistence",
 }
 
-// dimensionInferRules 按优先级从高到低匹配 summary。
+// dimensionInferRules 按优先级从高到低匹配 summary（首匹配生效）。
+//
+// v0.13 审计 VULN #2：旧表把「密码/token/内网/解析」这类泛词放在 cred-reuse/lateral/
+// upload 里且排在 authz/ssrf/recon 之前——开局子域意图的「DNS 解析」被记成 upload、
+// 「伪造 token 越权」被记成凭据复用、「SSRF 探测内网」被记成横向，覆盖率矩阵与同维度
+// 去重随之错位。现在：具体词优先（ssrf/upload/rce/injection/authz），泛词只保留
+// 领域限定形式（「密码复用」「内网横向」「文件解析漏洞」），recon 兜底，并补上此前
+// 缺失的 persistence 维度（dimensionTips 早有它，推断表却没有）。
 var dimensionInferRules = []struct {
 	dim string
 	kws []string
 }{
 	{dimPayment, []string{"支付", "改价", "回调", "结算", "资金", "退款", "payment", "checkout", "订单状态"}},
-	{dimCredReuse, []string{"凭据", "口令", "密码", "复用", "ak/sk", "accesskey", "token", "credential", "login as"}},
 	{dimPrivesc, []string{"提权", "root", "sudo", "suid", "系统权限", "privesc"}},
-	{dimLateral, []string{"横向", "内网", "跳板", "lateral", "pivot"}},
-	{dimUpload, []string{"上传", "upload", "文件包含", "解析"}},
-	{dimRCE, []string{"命令执行", "代码执行", "rce", "getshell", "webshell", "反序列化", "模板注入", "ssti"}},
 	{dimSSRF, []string{"ssrf", "元数据", "metadata", "内网探测", "回连"}},
-	{dimInjection, []string{"注入", "sqli", "sql", "xss", "越权参数", "injection"}},
-	{dimDataExport, []string{"取数", "导出", "批量数据", "未授权读", "数据面", "export", "dump"}},
+	{dimUpload, []string{"上传", "upload", "文件包含", "文件解析漏洞"}},
+	{dimRCE, []string{"命令执行", "代码执行", "rce", "getshell", "webshell", "反序列化", "模板注入", "ssti"}},
+	{dimInjection, []string{"注入", "sqli", "sql", "xss", "injection"}},
+	{dimDataExport, []string{"取数", "导出", "批量数据", "未授权读", "数据面", "export", "dump", "heapdump"}},
 	{dimAuthz, []string{"越权", "idor", "权限绕过", "未授权访问", "authz"}},
-	{dimRecon, []string{"侦察", "枚举", "扫描", "指纹", "目录", "子域", "端口", "recon"}},
+	{dimCredReuse, []string{"凭据", "口令", "密码复用", "密码爆破", "密码喷洒", "默认口令", "弱口令", "撞库", "复用泄露", "ak/sk", "accesskey", "credential", "login as"}},
+	{dimLateral, []string{"横向", "内网横向", "内网数据库", "内网穿透", "跳板", "lateral", "pivot"}},
+	{dimPersistence, []string{"权限维持", "持久化", "后门", "persistence"}},
+	{dimRecon, []string{"侦察", "枚举", "扫描", "指纹", "目录", "子域", "端口", "dns", "recon", "接口测绘", "提取接口"}},
 }
 
 func normalizeDimension(s string) string {
@@ -70,11 +80,16 @@ func normalizeDimension(s string) string {
 	return ""
 }
 
+// 维度关键词复用 goal_coverage.go 的 aliasMatch：纯 ASCII 关键词按整词命中（前后不是
+// ASCII 字母/数字；中文、空格、标点都算边界，所以「sql盲注」「提权到root」照常命中），
+// 带空格/符号的关键词（「sql 注入」「ak/sk」）仍按子串。不用 strings.Contains 是因为
+// 短词会被长英文单词吃掉：mysql/postgresql 命中「sql」、sourcemap 命中「rce」——现网把
+// 「mysql 弱口令」记成注入维度就是这个原因。
 func inferDimension(text string) string {
 	low := strings.ToLower(text)
 	for _, rule := range dimensionInferRules {
 		for _, kw := range rule.kws {
-			if strings.Contains(low, kw) {
+			if aliasMatch(low, kw) {
 				return rule.dim
 			}
 		}
@@ -90,33 +105,20 @@ func intentDimension(explicit, summary string) string {
 	return inferDimension(summary)
 }
 
-// IntentDimension is the exported form used by server-side reflection/coverage
-// code that already imports agent.
+// IntentDimension 是 intentDimension 的导出别名：server 包写终态经验时
+// 必须与 agent 用同一套归一，避免两处推断出不同维度。
 func IntentDimension(explicit, summary string) string { return intentDimension(explicit, summary) }
 
-// dimOther is for findings/facts that can't be attributed to a known dimension.
+// dimOther 是无法归类的维度（终态经验与覆盖率矩阵用它兜底）。
 const dimOther = "other"
 
+// dimensionOrder 是覆盖率矩阵/报告的固定展示顺序（不含 dimOther，调用方按需追加）。
 var dimensionOrder = []string{
 	dimRecon, dimAuthz, dimInjection, dimUpload, dimSSRF, dimRCE,
-	dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral,
+	dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral, dimPersistence,
 }
 
-var dimensionLabels = map[string]string{
-	dimRecon:      "侦察/枚举",
-	dimAuthz:      "越权/未授权",
-	dimInjection:  "注入",
-	dimUpload:     "上传/解析",
-	dimSSRF:       "SSRF/回连",
-	dimRCE:        "命令执行/反序列化",
-	dimCredReuse:  "凭据复用",
-	dimDataExport: "数据导出",
-	dimPayment:    "支付/订单",
-	dimPrivesc:    "提权",
-	dimLateral:    "横向",
-	dimOther:      "未归类",
-}
-
+// dimensionTips 是每个维度的「怎么测」一句话（覆盖率缺口与报告复用）。
 var dimensionTips = map[string]string{
 	dimRecon:      "对资产做 DNS/端口/指纹/目录与接口发现，结果写回资产。",
 	dimAuthz:      "用 A/B 双身份对照：无 token、空 token、换对象 id、普通用户访问管理接口。",
@@ -132,6 +134,9 @@ var dimensionTips = map[string]string{
 	dimOther:      "无法归类的发现，人工复核。",
 }
 
+// DimensionTip 返回维度的一句话打法提示；未知维度返回空串。
+func DimensionTip(dim string) string { return dimensionTips[dim] }
+
 // DimensionOrder returns the canonical display/aggregation order.
 func DimensionOrder() []string {
 	out := make([]string, len(dimensionOrder))
@@ -139,21 +144,37 @@ func DimensionOrder() []string {
 	return out
 }
 
-func DimensionLabel(d string) string {
-	if s, ok := dimensionLabels[d]; ok {
-		return s
+// DimensionLabel 返回维度的中文标签（提示词/报告/反思块共用）。
+func DimensionLabel(dim string) string {
+	switch dim {
+	case dimRecon:
+		return "侦察"
+	case dimAuthz:
+		return "越权/未授权"
+	case dimInjection:
+		return "注入"
+	case dimUpload:
+		return "文件上传"
+	case dimSSRF:
+		return "SSRF"
+	case dimRCE:
+		return "命令执行"
+	case dimCredReuse:
+		return "凭据复用"
+	case dimDataExport:
+		return "数据导出"
+	case dimPayment:
+		return "支付/业务逻辑"
+	case dimPrivesc:
+		return "提权"
+	case dimLateral:
+		return "横向"
+	case dimPersistence:
+		return "权限维持"
+	case dimOther:
+		return "其他"
 	}
-	if d == "" {
-		return dimensionLabels[dimOther]
-	}
-	return d
-}
-
-func DimensionTip(d string) string { return dimensionTips[d] }
-
-func DimensionKnown(d string) bool {
-	_, ok := dimensionLabels[d]
-	return ok
+	return dim
 }
 
 // IsExploitDimension 判断该维度是否属于「利用/深挖」类：这类意图经常需要

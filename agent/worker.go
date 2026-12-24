@@ -215,6 +215,9 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
 
+// MaxTurns 返回本 worker 的回合上限（engine 的回合提醒 watcher 用；0 = 不限）。
+func (w *Worker) MaxTurns() int { return w.maxTurns }
+
 func (w *Worker) compactionWindow() int {
 	if w.windowFn != nil {
 		return w.windowFn()

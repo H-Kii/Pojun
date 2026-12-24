@@ -66,7 +66,16 @@ func (t *ToolSet) upsertScopedSubdomain(tool string, req db.UpsertSubdomainReq) 
 }
 
 func (t *ToolSet) upsertScopedIP(tool string, req db.UpsertIPReq) (int64, bool, string, error) {
-	tid, q, reason := t.scopedTaskID(tool, nil, []string{req.IP}, nil, 0)
+	// 已批准域名解析出的 IP 属于该域名的攻击面（insert_assets 传入 bound_domains）：
+	// 先按 bound_domains 评估范围，IP 挂到任务而不是被「不在批准 CIDR」隔离；
+	// 直接访问纯 IP 目标仍受 ScopeAllowsHost 约束。（内部版 v0.12.70 取长，批七 A8。）
+	tid, q, reason := t.scopedTaskID(tool, req.BoundDomains, []string{req.IP}, nil, 0)
+	if !q && len(req.BoundDomains) > 0 {
+		// 兜底：IP 本身可能落在显式批准的 CIDR 内（bound_domains 无命中时）。
+		if tid2, q2, reason2 := t.scopedTaskID(tool, nil, []string{req.IP}, nil, 0); q2 {
+			tid, q, reason = tid2, q2, reason2
+		}
+	}
 	req.TaskID = tid
 	id, err := t.as.UpsertIP(req)
 	if err == nil && q {

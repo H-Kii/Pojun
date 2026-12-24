@@ -360,6 +360,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateAgentRunSeconds(); err != nil {
 		return fmt.Errorf("migrate agent run seconds: %w", err)
 	}
+	if err := d.migrateAgentDepthMaxTurns(); err != nil {
+		return fmt.Errorf("migrate agent depth max turns: %w", err)
+	}
 	if err := d.migrateContextWindowK(); err != nil {
 		return fmt.Errorf("migrate context window k: %w", err)
 	}
@@ -708,6 +711,25 @@ func (d *DB) migrateAgentRunSeconds() error {
 	}
 	if err := d.applyAgentRunSeconds(3600, 1200); err != nil {
 		return err
+	}
+	return d.SetSetting(flag, "done")
+}
+
+// migrateAgentDepthMaxTurns 把内置 worker/planner 仍为 0（不限）的 max_turns 一次性
+// 填为 300/48（内部版 v0.12.71 取长，批七 A3）。公开版内置行从未有过非 0 默认——
+// schema DEFAULT 0 且 seed 不写——对应风险是「无上限空转」（内部版同点位是
+// 120 轮截断，已抬到 300/48）。只动仍为 0 的行；用户在 Agent 管理里改过的值不动。
+// 之后用户仍可改回 0（=不限），迁移只跑一次。
+func (d *DB) migrateAgentDepthMaxTurns() error {
+	const flag = "agents_max_turns_depth_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE agents SET max_turns=300 WHERE key='worker' AND max_turns=0`); err != nil {
+		return fmt.Errorf("agent depth max turns worker: %w", err)
+	}
+	if _, err := d.Exec(`UPDATE agents SET max_turns=48 WHERE key='planner' AND max_turns=0`); err != nil {
+		return fmt.Errorf("agent depth max turns planner: %w", err)
 	}
 	return d.SetSetting(flag, "done")
 }

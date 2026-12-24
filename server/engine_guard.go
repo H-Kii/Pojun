@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"log"
 	"regexp"
 	"strings"
@@ -382,4 +383,109 @@ func variantIntentsFromPG(pg *db.DB) bool {
 		return true
 	}
 	return v == "true" || v == "1"
+}
+
+
+// ---------- 回合提醒（内部版 v0.12.71 取长，批七 A2） ----------
+//
+// maxTurns 是 SDK 的硬收尾边界：到点进 settlement，只留几轮写回。任务 #110 实测
+// 24 条截断意图里 84 次写回挤在最后一个四分之一——中间约 100 轮持续探测却几乎
+// 不落库，异常收场就全丢。提醒分两类：
+//   - 进度检查点：连续 turnWritebackGapTurns 轮没有任何写回 → 提醒「先写回，再继续」，
+//     只提醒不停；写回（或上一次提醒）后重新计时，每条意图最多 maxTurnGapNudges 次。
+//   - 临期收尾：约 92%（至少留 2 轮）时提醒一次「立即写回并收尾」。
+
+const (
+	turnWritebackGapTurns  = 60
+	maxTurnGapNudges       = 4
+	minTurnBudgetForNudges = 8
+)
+
+// turnWritebackTools 是「写回图谱/证据」的工具：成功调用一次即视为有过写回。
+var turnWritebackTools = map[string]bool{
+	"record_fact": true, "report_finding": true, "insert_assets": true,
+	"save_evidence": true, "report_capability": true,
+}
+
+// turnWrapUpTurn 返回临期收尾提醒的回合号（0 = 回合上限过小，不提醒）。
+func turnWrapUpTurn(maxTurns int) int {
+	if maxTurns < minTurnBudgetForNudges {
+		return 0
+	}
+	margin := maxTurns * 8 / 100
+	if margin < 2 {
+		margin = 2
+	}
+	return maxTurns - margin
+}
+
+func turnGapNudge(used, maxTurns, gap int) string {
+	return fmt.Sprintf(
+		"【进度检查点】本意图已执行约 %d / %d 轮，且已连续约 %d 轮没有任何写回。"+
+			"请先把已经确认的结论落库——新资产 insert_assets、探索结论/事实 record_fact（否定结论也算），"+
+			"确认漏洞 report_finding——然后**继续**执行未完成的步骤。"+
+			"平台会清理较早的工具输出，不及时写回的结论会随上下文丢失。",
+		used, maxTurns, gap)
+}
+
+func turnWrapUpNudge(used, maxTurns int) string {
+	return fmt.Sprintf(
+		"【回合临期提醒】本意图已执行约 %d / %d 轮，即将达到回合上限并被平台强制收尾。"+
+			"请立即把已确认的结论全部写回（record_fact / report_finding / insert_assets），"+
+			"做完手头这一步后给出最终答复；不要再开新的多步链，未验证的方向写清下一步交给规划者。",
+		used, maxTurns)
+}
+
+// turnBudgetWatcher counts model turns (usage activities) and enqueues the two
+// kinds of reminders above. It works even under relentless (where token/minute
+// soft budgets are disabled) because maxTurns is a hard SDK settlement boundary.
+func turnBudgetWatcher(maxTurns int, steer func(string) error, label string) func(db.Activity) {
+	wrapTurn := turnWrapUpTurn(maxTurns)
+	if wrapTurn <= 0 {
+		return nil
+	}
+	var mu sync.Mutex
+	turns, lastWriteback, lastNudge, gapNudges := 0, 0, 0, 0
+	wrapped := false
+	return func(a db.Activity) {
+		if a.Kind == "tool_result" {
+			if !a.IsError && turnWritebackTools[a.Tool] {
+				mu.Lock()
+				lastWriteback = turns + 1
+				mu.Unlock()
+			}
+			return
+		}
+		if a.Kind != "usage" {
+			return
+		}
+		mu.Lock()
+		turns++
+		n := turns
+		var msg string
+		switch {
+		case n >= wrapTurn && !wrapped:
+			wrapped = true
+			msg = turnWrapUpNudge(n, maxTurns)
+		default:
+			anchor := lastWriteback
+			if lastNudge > anchor {
+				anchor = lastNudge
+			}
+			if gap := n - anchor; gap >= turnWritebackGapTurns && gapNudges < maxTurnGapNudges {
+				gapNudges++
+				lastNudge = n
+				msg = turnGapNudge(n, maxTurns, n-lastWriteback)
+			}
+		}
+		mu.Unlock()
+		if msg == "" {
+			return
+		}
+		if err := steer(msg); err != nil {
+			log.Printf("[turn-budget %s] 回合提醒入队失败: %v", label, err)
+		} else {
+			log.Printf("[turn-budget %s] 第 %d/%d 轮已注入回合提醒", label, n, maxTurns)
+		}
+	}
 }

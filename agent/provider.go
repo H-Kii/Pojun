@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
@@ -446,6 +448,15 @@ type quotaAwareTransport struct {
 	// anthropic-format providers — OpenAI-family formats carry reasoning
 	// differently and are left untouched. See Config.StripHistoryThinking.
 	stripHistoryThinking bool
+	// headerTimeout overrides llmResponseHeaderTimeout for tests (0 = setting).
+	headerTimeout time.Duration
+}
+
+func (t quotaAwareTransport) responseHeaderTimeout() time.Duration {
+	if t.headerTimeout > 0 {
+		return t.headerTimeout
+	}
+	return llmResponseHeaderTimeout()
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -478,12 +489,58 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// raw wire bodies can be persisted. This is the only layer that still sees
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
+	// When LLM recording is on, the Recorder puts a Capture on the context so the
+	// raw wire bodies can be persisted. This is the only layer that still sees
+	// them: norma builds the request body internally and decodes the SSE response
+	// before either reaches the recorder.
+	// 响应头超时（内部版 v0.12.70 取长，批七 A6）：网关收连不回头时挂在 run
+	// deadline（数小时）——CAS 计时器把「超时」与「响应已到」互斥，响应头返回后
+	// 立即解除。超时作为 failover-eligible 的传输错误返回。
+	var (
+		headerCancel  context.CancelFunc
+		headerTimer   *time.Timer
+		headerTimeout time.Duration
+		headerFired   atomic.Bool
+	)
+	if d := t.responseHeaderTimeout(); d > 0 {
+		headerTimeout = d
+		var ctx context.Context
+		ctx, headerCancel = context.WithCancel(req.Context())
+		req = req.WithContext(ctx)
+		headerTimer = time.AfterFunc(d, func() {
+			if headerFired.CompareAndSwap(false, true) {
+				headerCancel()
+			}
+		})
+	}
 	capt := llmrec.CaptureFrom(req.Context())
 	capt.SetRequest(requestBodySnapshot(req))
 
 	resp, err := t.base.RoundTrip(req)
+	timedOut := false
+	if headerTimer != nil {
+		headerTimer.Stop()
+		timedOut = !headerFired.CompareAndSwap(false, true)
+	}
 	if err != nil || resp == nil {
+		if headerCancel != nil {
+			headerCancel()
+		}
+		if headerTimeout > 0 && timedOut {
+			return nil, fmt.Errorf("%w after %s: %v", errLLMResponseHeaderTimeout, headerTimeout, err)
+		}
 		return resp, err
+	}
+	if headerTimeout > 0 && timedOut {
+		_ = resp.Body.Close()
+		if headerCancel != nil {
+			headerCancel()
+		}
+		return nil, fmt.Errorf("%w after %s", errLLMResponseHeaderTimeout, headerTimeout)
+	}
+	// 响应头已返回：解除看门狗 ctx（提前取消会中断流读取），改由 body Close 释放。
+	if headerCancel != nil {
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: headerCancel}
 	}
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
@@ -661,7 +718,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, stripHistor
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: sanitizeUserAgent(userAgent), stripHistoryThinking: stripHistoryThinking}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: sanitizeUserAgent(userAgent), stripHistoryThinking: stripHistoryThinking, headerTimeout: llmResponseHeaderTimeout()}}, nil
 }
 
 // sanitizeUserAgent makes any user-supplied UA safe to send as a single HTTP
@@ -680,6 +737,35 @@ func sanitizeUserAgent(s string) string {
 		return r
 	}, s)
 }
+
+// errLLMResponseHeaderTimeout covers the window BEFORE HTTP response headers
+// arrive. idleTimeoutBody only starts reading after RoundTrip returns; a gateway
+// that accepts the connection then never sends headers used to hang until the
+// run deadline (hours). Treated as a failover-eligible transport error.
+// （内部版 v0.12.70 取长，批七 A6。）
+var errLLMResponseHeaderTimeout = errors.New("llm response header timeout")
+
+// llmResponseHeaderTimeout reuses the stream idle watchdog setting so operators
+// have one knob. 0/negative disables both.
+func llmResponseHeaderTimeout() time.Duration {
+	return defaultStreamIdleTimeout
+}
+
+// cancelOnCloseBody releases the per-request header-watchdog context when the
+// response body is closed (canceling it earlier would abort stream reads).
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return err
+}
+
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
 // connection test to the server log, so "点击测试" leaves a diagnosable trail of
