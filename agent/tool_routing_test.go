@@ -19,7 +19,8 @@ func TestRenderToolRoutingStats(t *testing.T) {
 		},
 		[]db.ToolOutcomeStat{{Tool: "nmap", Uses: 10, Errors: 7}},
 	)
-	for _, want := range []string{"侦察/枚举", "http_request：5 次 / 错误 0（0%）", "Bash：10 次 / 错误 2（20%）", "历史高错误率", "nmap：10 次 / 错误 7（70%）", "未列出的工具不代表不能用"} {
+	// A15（v0.12.71 取长）维度标签统一走 DimensionLabel，recon 简化为「侦察」。
+	for _, want := range []string{"侦察", "http_request：5 次 / 错误 0（0%）", "Bash：10 次 / 错误 2（20%）", "历史高错误率", "nmap：10 次 / 错误 7（70%）", "未列出的工具不代表不能用"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q:\n%s", want, got)
 		}

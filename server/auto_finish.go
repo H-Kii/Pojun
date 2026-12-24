@@ -18,6 +18,10 @@ const (
 	settingAutoFinishMinRounds  = "auto_finish_min_rounds"
 	settingAutoFinishCoverage   = "auto_finish_coverage_pct"
 	settingAutoFinishMaxRounds  = "auto_finish_max_rounds"
+	// 「有产出则延长」（内部版 v0.12.71 取长，批七 A14）：轮数到点后先看最近
+	// roundsProgressWindow 轮的产出，仍有新增（事实+2/漏洞/已测资产）就按步长延长，
+	// 硬上限=配置值×3；关闭则严格按配置轮数收尾（v0.12.71 之前的行为）。
+	settingAutoFinishExtendOnProgress = "auto_finish_extend_on_progress"
 
 	defaultAutoFinishIdleRounds = 3
 	defaultAutoFinishMinRounds  = 5
@@ -31,23 +35,29 @@ type autoFinishConfig struct {
 	MinRounds   int
 	CoveragePct int
 	MaxRounds   int
+	// ExtendOnProgress：max 到点后「有产出则延长」开关（默认开）。
+	ExtendOnProgress bool
 }
 
 // autoFinishConfigFromPG 读取全局设置并夹逼到安全范围。读库失败时用默认值，
 // 绝不能因为设置查询失败把任务卡死在“永不收尾”。
 func autoFinishConfigFromPG(pg *db.DB) autoFinishConfig {
 	c := autoFinishConfig{
-		Enabled:     true,
-		IdleRounds:  defaultAutoFinishIdleRounds,
-		MinRounds:   defaultAutoFinishMinRounds,
-		CoveragePct: defaultAutoFinishCoverage,
-		MaxRounds:   defaultAutoFinishMaxRounds,
+		Enabled:          true,
+		IdleRounds:       defaultAutoFinishIdleRounds,
+		MinRounds:        defaultAutoFinishMinRounds,
+		CoveragePct:      defaultAutoFinishCoverage,
+		MaxRounds:        defaultAutoFinishMaxRounds,
+		ExtendOnProgress: true,
 	}
 	if pg == nil {
 		return c
 	}
 	if v, ok, err := pg.GetSetting(settingAutoFinishEnabled); err == nil && ok {
 		c.Enabled = v == "true" || v == "1"
+	}
+	if v, ok, err := pg.GetSetting(settingAutoFinishExtendOnProgress); err == nil && ok {
+		c.ExtendOnProgress = !(v == "false" || v == "0")
 	}
 	if n, ok := settingInt(pg, settingAutoFinishIdleRounds); ok {
 		c.IdleRounds = clampInt(n, 2, 20)
@@ -87,16 +97,18 @@ func clampInt(n, lo, hi int) int {
 }
 
 // evaluateAutoFinish 是纯判定函数（便于单测）。active 表示存在 open/running
-// 意图；coveragePct 为 0..100，0=覆盖率不可用/关闭。
+// 意图；coveragePct 为 0..100，0=覆盖率不可用/关闭。maxRounds 是本轮生效的
+// 轮数上限（0=不限）——生产路径由 roundsBudgetTracker 给出（可能因有产出被
+// 延长过），纯函数本身不再读 cfg.MaxRounds，避免与 roundsDecision 双头判定。
 //
 // 判定优先级：最大轮数（硬上限，可在有意图时收）→ 覆盖率 → 连续零新增。
 // idle/coverage 都要求 active=false，避免把正在推进的任务误收。
-func evaluateAutoFinish(round int64, idle int, active bool, coveragePct int, cfg autoFinishConfig) (reason, detail string, ok bool) {
+func evaluateAutoFinish(round int64, idle int, active bool, coveragePct int, maxRounds int64, cfg autoFinishConfig) (reason, detail string, ok bool) {
 	if !cfg.Enabled {
 		return "", "", false
 	}
-	if cfg.MaxRounds > 0 && round >= int64(cfg.MaxRounds) {
-		return "auto_rounds", fmt.Sprintf("达到最大规划轮数 %d", cfg.MaxRounds), true
+	if maxRounds > 0 && round >= maxRounds {
+		return "auto_rounds", fmt.Sprintf("达到最大规划轮数 %d", maxRounds), true
 	}
 	if round < int64(cfg.MinRounds) {
 		return "", "", false
@@ -170,7 +182,27 @@ func (e *Engine) recordAndEvaluateAutoFinish(t *Task, round int64, triggers []ag
 		log.Printf("[auto-finish] task %s 读取 frontier 失败，暂不判定: %v", t.ID, err)
 		return
 	}
-	reason, detail, ok := evaluateAutoFinish(round, idle, active, coveragePct, cfg)
+	// 轮数上限（批七 A14，v0.12.71 取长）：到点后先看最近窗口的产出——仍在产出
+	// 就延长并在任务页写明原因（任务比设置里的轮数跑得久必须可见），无产出/已到
+	// 硬上限/开关关闭才按配置轮数收尾。
+	maxRounds := int64(0)
+	if cfg.MaxRounds > 0 {
+		tracker := e.roundsBudgetFor(t.ID, cfg.MaxRounds)
+		tracker.observe(progressPoint{round: round, facts: facts, findings: findings, tested: tested})
+		prevLimit := tracker.currentLimit()
+		settle, detail, limit := roundsDecision(tracker, round, cfg.ExtendOnProgress)
+		if settle {
+			log.Printf("[auto-finish] task %s 触发收尾：%s（round=%d idle=%d active=%v coverage=%d%%）",
+				t.ID, detail, round, idle, active, coveragePct)
+			t.requestSettle("auto_rounds", detail)
+			return
+		}
+		if limit > prevLimit {
+			e.noteRoundsExtended(t, tracker, round, limit)
+		}
+		maxRounds = limit
+	}
+	reason, detail, ok := evaluateAutoFinish(round, idle, active, coveragePct, maxRounds, cfg)
 	if !ok {
 		return
 	}

@@ -164,6 +164,11 @@ type Engine struct {
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
+	// roundsBudget: taskID -> *roundsBudgetTracker，auto_finish_max_rounds 的
+	// 「有产出则延长」预算（批七 A14，v0.12.71 取长）。进程内状态，随任务移除
+	// （unregister 清理块）与终态复活（resetTerminalRevival）一并清理。
+	roundsBudget sync.Map
+
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
 	deadline     sync.Map // taskID -> int64 unix, 绝对截止时刻(首次运行时盖章;0/缺省=不限)
@@ -371,6 +376,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.paused.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
+	e.roundsBudget.Delete(taskID)
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)

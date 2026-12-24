@@ -30,7 +30,7 @@ func TestEvaluateAutoFinish(t *testing.T) {
 		{"max-zero-unlimited", 500, 0, false, 0, autoFinishConfig{Enabled: true, IdleRounds: 3, MinRounds: 5, MaxRounds: 0}, "", false},
 	}
 	for _, tc := range cases {
-		reason, _, ok := evaluateAutoFinish(tc.round, tc.idle, tc.active, tc.coverage, tc.cfg)
+		reason, _, ok := evaluateAutoFinish(tc.round, tc.idle, tc.active, tc.coverage, int64(tc.cfg.MaxRounds), tc.cfg)
 		if ok != tc.wantDecision || reason != tc.wantReason {
 			t.Fatalf("%s: got (%q,%v) want (%q,%v)", tc.name, reason, ok, tc.wantReason, tc.wantDecision)
 		}
