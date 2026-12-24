@@ -734,29 +734,226 @@ FROM finding_updates WHERE finding_id=$1 ORDER BY id DESC LIMIT 200`, findingID)
 	return out, rows.Err()
 }
 
-// FindingMergeCandidates 返回弱键命中的同任务候选（不含已合并/终态）。
-func (d *DB) FindingMergeCandidates(ctx context.Context, findingID int64) ([]*DBFinding, error) {
-	rows, err := d.QueryContext(ctx, `SELECT DISTINCT fk2.finding_id
+type findingQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// queryMergeCandidateIDs 合并精确弱键候选与语义候选。语义候选只用于提示：
+// 同 task、同 vulnclass、资产有交集、标题 Jaccard 达标，避免结构化字段缺失时
+// 漏掉明显重复上报（任务 110 的 903 未看到 899/900）。
+func queryMergeCandidateIDs(ctx context.Context, q findingQueryer, findingID int64, limit int) ([]int64, error) {
+	if findingID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	// Weak keys are read from the finding_keys table directly so both the
+	// in-transaction recording path and the HTTP lookup path share one query.
+	keyRows, err := q.QueryContext(ctx, `SELECT dedup_key, kind FROM finding_keys WHERE finding_id=$1`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	var weak []string
+	for keyRows.Next() {
+		var key, kind string
+		if err := keyRows.Scan(&key, &kind); err != nil {
+			keyRows.Close()
+			return nil, err
+		}
+		switch kind {
+		case FindingKeyName, FindingKeyAssetClass, FindingKeyEndpoint, FindingKeyParam:
+			weak = append(weak, key)
+		}
+	}
+	if err := keyRows.Err(); err != nil {
+		keyRows.Close()
+		return nil, err
+	}
+	keyRows.Close()
+	out := make([]int64, 0, 8)
+	seen := map[int64]bool{}
+	if len(weak) > 0 {
+		args := []any{findingID}
+		ph := make([]string, 0, len(weak))
+		for _, k := range weak {
+			args = append(args, k)
+			ph = append(ph, fmt.Sprintf("$%d", len(args)))
+		}
+		rows, err := q.QueryContext(ctx, `SELECT DISTINCT fk2.finding_id
 FROM finding_keys fk1
 JOIN finding_keys fk2 ON fk2.dedup_key=fk1.dedup_key AND fk2.finding_id<>fk1.finding_id
 JOIN findings f ON f.id=fk2.finding_id
 WHERE fk1.finding_id=$1 AND fk1.kind IN ('name','asset_class','endpoint','param')
+  AND fk1.dedup_key IN (`+strings.Join(ph, ",")+`)
   AND f.status IN ('pending','in_progress','confirmed')
   AND f.task_id=(SELECT task_id FROM findings WHERE id=$1)
-LIMIT 20`, findingID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := make([]int64, 0, 8)
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+ORDER BY fk2.finding_id
+LIMIT 20`, args...)
+		if err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !seen[id] && len(out) < limit {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	if err := rows.Err(); err != nil {
+
+	if len(out) >= limit {
+		return out, nil
+	}
+	var baseTaskID int64
+	var baseVulnClass, baseName, baseAssetsJSON string
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(task_id,0), COALESCE(vulnclass,''), COALESCE(name,''), COALESCE(asset_ids::text,'[]') FROM findings WHERE id=$1`, findingID)
+	if err != nil {
+		return out, nil
+	}
+	if !rows.Next() {
+		rows.Close()
+		return out, nil
+	}
+	_ = rows.Scan(&baseTaskID, &baseVulnClass, &baseName, &baseAssetsJSON)
+	rows.Close()
+	var baseAssets []int64
+	_ = json.Unmarshal([]byte(baseAssetsJSON), &baseAssets)
+	baseTokens := findingTitleTokens(baseName)
+	if len(baseAssets) == 0 || len(baseTokens) == 0 || baseTaskID <= 0 {
+		return out, nil
+	}
+	srows, err := q.QueryContext(ctx, `SELECT id, COALESCE(name,''), COALESCE(asset_ids::text,'[]')
+FROM findings
+WHERE task_id=$1 AND id<>$2 AND COALESCE(vulnclass,'')=$3
+  AND status IN ('pending','in_progress','confirmed')
+ORDER BY id LIMIT 100`, baseTaskID, findingID, baseVulnClass)
+	if err != nil {
+		return out, nil
+	}
+	defer srows.Close()
+	for srows.Next() && len(out) < limit {
+		var id int64
+		var name, assetsJSON string
+		if err := srows.Scan(&id, &name, &assetsJSON); err != nil {
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		var assets []int64
+		_ = json.Unmarshal([]byte(assetsJSON), &assets)
+		if !int64SlicesOverlap(baseAssets, assets) {
+			continue
+		}
+		if findingTitleJaccard(baseTokens, findingTitleTokens(name)) < 0.18 {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// findingTitleTokens builds lowercase ASCII words and CJK bigrams for a
+// conservative duplicate-title similarity check. Kept local to candidate
+// detection so it does not affect identity keys or auto-merge decisions.
+func findingTitleTokens(s string) map[string]struct{} {
+	out := map[string]struct{}{}
+	runes := []rune(strings.ToLower(s))
+	var word []rune
+	var cjk []rune
+	flushWord := func() {
+		if len(word) >= 2 {
+			out[string(word)] = struct{}{}
+		}
+		word = word[:0]
+	}
+	flushCJK := func() {
+		if len(cjk) == 1 {
+			out[string(cjk)] = struct{}{}
+		} else {
+			for i := 0; i+1 < len(cjk); i++ {
+				out[string(cjk[i:i+2])] = struct{}{}
+			}
+		}
+		cjk = cjk[:0]
+	}
+	for _, r := range runes {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_':
+			if len(cjk) > 0 {
+				flushCJK()
+			}
+			word = append(word, r)
+		case r >= 0x4e00 && r <= 0x9fff:
+			flushWord()
+			cjk = append(cjk, r)
+		default:
+			flushWord()
+			flushCJK()
+		}
+	}
+	flushWord()
+	flushCJK()
+	return out
+}
+
+func findingTitleJaccard(a, b map[string]struct{}) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union <= 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func int64SlicesOverlap(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[int64]bool, len(a))
+	for _, v := range a {
+		set[v] = true
+	}
+	for _, v := range b {
+		if set[v] {
+			return true
+		}
+	}
+	return false
+}
+
+// FindingMergeCandidates 返回弱键命中的同任务候选（不含已合并/终态）。语义候选
+// （同任务/同类/资产交集/标题 Jaccard≥0.18）只用于提示，不参与自动合并（批七 A9，
+// 内部版 v0.12.71 取长；任务 110 的 #903 没看到 #899/#900 就漏在这）。
+func (d *DB) FindingMergeCandidates(ctx context.Context, findingID int64) ([]*DBFinding, error) {
+	var exists bool
+	if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`, findingID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return []*DBFinding{}, nil
+	}
+	ids, err := queryMergeCandidateIDs(ctx, d, findingID, 20)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]*DBFinding, 0, len(ids))

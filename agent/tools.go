@@ -3471,6 +3471,9 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// evidence_check（v0.4.71）：规划阶段复核高/危漏洞证据是否足以支撑危害结论。
 		t.evidenceCheck(),
 		t.auditFindingTool(),
+		// merge_findings（批七 A9，内部版 v0.12.71 取长）：planner 合并同任务重复漏洞
+		// （report_finding 的 merge_into 只作用于新报告；已落库的重复没有 agent 侧合并路径）。
+		t.mergeFindings(),
 		t.validateFinding(),
 		t.readOutput(),
 	}

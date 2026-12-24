@@ -319,6 +319,10 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	agent.CapturePlaybookFn = func(taskID int64, findingID int64, marker string) (int64, error) {
 		return pg.CapturePlaybook(taskID, findingID, marker)
 	}
+	// merge_findings 的落库回调（批七 A9）：planner 合并同任务重复漏洞记录。
+	agent.MergeFindingsFn = func(ctx context.Context, taskID, targetID int64, sourceIDs []int64, reason string) (*db.DBFinding, error) {
+		return pg.MergeFindings(ctx, taskID, targetID, sourceIDs, reason)
+	}
 	agent.FindingAssetInfoFn = func(findingID int64) (string, int64, []string, string, int64, bool) {
 		var assetIDsJSON []byte
 		if err := pg.QueryRow(`SELECT asset_ids FROM findings WHERE id=$1`, findingID).Scan(&assetIDsJSON); err != nil {

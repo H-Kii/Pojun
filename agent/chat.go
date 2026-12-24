@@ -145,7 +145,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		base = append(base, tsx.viewImage())
 	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, Kind: KindChat})
+	// 循环守卫（批七 A12，内部版 v0.12.74 取长）：派生可取消的子 context，同一工具
+	// 近乎相同参数连续调用达硬阈值时中止本轮（按 AbortChatLoopGuard 渲染终态说明）。
+	ctx, abortLoop := context.WithCancelCause(ctx)
+	defer abortLoop(AbortChatTurnFinished)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
+	tools = wrapChatLoopGuard(tools, abortLoop)
 	defer cleanup()
 
 	chatSys := chatSystemWith(agentKey, c.workDir, sessionWorkDir, ProfilePromptFrom(ctx))
