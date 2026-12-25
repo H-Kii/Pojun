@@ -3,13 +3,23 @@ package vulnintel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	// NVD 单页 2000 条约 8-10 MB；本地代理偶尔在超时窗口内只传完一部分。
+	nvdRequestTimeout = 60 * time.Second
+	// 代理路径失败后直连重试的预算。实测同页经代理卡住时，直连约 10-30s。
+	nvdDirectRetryTimeout = 90 * time.Second
 )
 
 // NvdClient talks to the NVD CVE API 2.0. Anonymous access is rate limited to
@@ -18,7 +28,12 @@ import (
 type NvdClient struct {
 	Base   string // override for tests; default services.nvd.nist.gov
 	APIKey string
-	HTTP   *http.Client
+	HTTP   *http.Client // primary client (configured proxy, with header-level direct fallback)
+	// Direct 仅在配置了代理时非空：整页（含响应体读取/解码）在代理路径超时或
+	// 被中途截断时，用同一个查询直连重试一次。只靠 Transport 层回退不够——
+	// 代理常常先返回 200 响应头，再在传大响应体时卡住/超时，此时 RoundTrip
+	// 早已返回，读 body 的错误只能在这里兜。
+	Direct *http.Client
 }
 
 func NewNvdClient(apiKey string, proxyURL string) (*NvdClient, error) {
@@ -30,9 +45,24 @@ func NewNvdClient(apiKey string, proxyURL string) (*NvdClient, error) {
 	return &NvdClient{
 		Base:   "https://services.nvd.nist.gov",
 		APIKey: strings.TrimSpace(apiKey),
-		HTTP:   &http.Client{Timeout: 60 * time.Second, Transport: transport},
+		HTTP:   &http.Client{Timeout: nvdRequestTimeout, Transport: transport},
+		Direct: newNvdDirectClient(proxyURL),
 	}, nil
 }
+
+// newNvdDirectClient 返回绕过代理的直连客户端；只有配置了代理时才需要，
+// 未配置代理时 HTTP 本身就是直连，不再重复一层。
+func newNvdDirectClient(proxyURL string) *http.Client {
+	if strings.TrimSpace(proxyURL) == "" {
+		return nil
+	}
+	tr, err := newFallbackTransport("")
+	if err != nil {
+		return nil
+	}
+	return &http.Client{Timeout: nvdDirectRetryTimeout, Transport: tr}
+}
+
 // nvdResponse is the subset of the CVE API 2.0 envelope we consume.
 type nvdResponse struct {
 	ResultsPerPage  int          `json:"resultsPerPage"`
@@ -46,14 +76,14 @@ type nvdWrapper struct {
 }
 
 type nvdCVE struct {
-	ID             string               `json:"id"`
-	Published      string               `json:"published"`
-	LastModified   string               `json:"lastModified"`
-	Descriptions   []nvdDescription     `json:"descriptions"`
+	ID             string                     `json:"id"`
+	Published      string                     `json:"published"`
+	LastModified   string                     `json:"lastModified"`
+	Descriptions   []nvdDescription           `json:"descriptions"`
 	Metrics        map[string]json.RawMessage `json:"metrics"`
-	Weaknesses     []nvdWeakness        `json:"weaknesses"`
-	Configurations []nvdConfiguration   `json:"configurations"`
-	References     []nvdReference       `json:"references"`
+	Weaknesses     []nvdWeakness              `json:"weaknesses"`
+	Configurations []nvdConfiguration         `json:"configurations"`
+	References     []nvdReference             `json:"references"`
 }
 
 type nvdDescription struct {
@@ -65,9 +95,9 @@ type nvdMetric struct {
 	Source   string `json:"source"`
 	Type     string `json:"type"`
 	CVSSData struct {
-		BaseScore  float64 `json:"baseScore"`
-		BaseSeverity string `json:"baseSeverity"`
-		VectorString string `json:"vectorString"`
+		BaseScore    float64 `json:"baseScore"`
+		BaseSeverity string  `json:"baseSeverity"`
+		VectorString string  `json:"vectorString"`
 	} `json:"cvssData"`
 }
 
@@ -157,17 +187,50 @@ func (c *NvdClient) FetchPublished(ctx context.Context, startIndex, resultsPerPa
 	return c.fetch(ctx, q)
 }
 
-// fetch 执行一次 NVD 查询并解码。
+// fetch 执行一次 NVD 查询并解码。配置了代理时，代理路径的整页请求
+// （含读响应体/解码）若超时或被截断，会改走直连重试一次；HTTP 4xx/429
+// 不重试（那是源侧的答案，换路无用且会多耗匿名配额）。
 func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, error) {
+	if err := c.waitNvdSlot(ctx); err != nil {
+		return nil, err
+	}
+	out, err := c.fetchOnce(ctx, c.HTTP, q)
+	if err == nil {
+		return out, nil
+	}
+	if c.Direct == nil || c.Direct == c.HTTP || ctx.Err() != nil {
+		return nil, err
+	}
+	var rl *RateLimited
+	if errors.As(err, &rl) {
+		return nil, err // 保留 Retry-After 语义，让同步循环按配额等待
+	}
+	if !isRetryableNVDFetchError(err) {
+		return nil, err
+	}
+	log.Printf("[vulnintel] nvd 经代理整页请求失败，改直连重试同一页: %v", err)
+	if werr := c.waitNvdSlot(ctx); werr != nil {
+		return nil, werr
+	}
+	out2, err2 := c.fetchOnce(ctx, c.Direct, q)
+	if err2 != nil {
+		return nil, fmt.Errorf("代理失败(%v)；直连重试失败: %w", err, err2)
+	}
+	return out2, nil
+}
+
+// fetchOnce 用指定 client 执行一次完整请求并解码。客户端超时覆盖到响应体
+// 读完为止，因此能捕获“响应头已到、代理传大包时卡住”的情况。
+func (c *NvdClient) fetchOnce(ctx context.Context, hc *http.Client, q url.Values) (*nvdResponse, error) {
 	base := c.Base
 	if base == "" {
 		base = "https://services.nvd.nist.gov"
 	}
-	// 共享限速闸门：主同步与快通道打的是同一个 NVD，额度是共享的。
-	// 不在这里排队，两条链路会各自按自己的节奏超限（实测快通道第一页就
-	// rate limited）。
-	if err := c.waitNvdSlot(ctx); err != nil {
-		return nil, err
+	if hc == nil {
+		hc = c.HTTP
+	}
+	if hc == nil {
+		return nil, errors.New("nvd client: nil http client")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/rest/json/cves/2.0?"+q.Encode(), nil)
 	if err != nil {
@@ -177,7 +240,7 @@ func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, erro
 	if c.APIKey != "" {
 		req.Header.Set("apiKey", c.APIKey)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +259,33 @@ func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, erro
 		return nil, fmt.Errorf("nvd api decode: %w", err)
 	}
 	return &out, nil
+}
+
+// isRetryableNVDFetchError 判断整页请求是否值得换直连再试一次：超时、
+// 连接被重置/截断/EOF，以及上游 5xx。4xx 不重试。
+func isRetryableNVDFetchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isTransportFailure(err) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "client.timeout") {
+		return true
+	}
+	if strings.HasPrefix(msg, "nvd api status 5") {
+		return true
+	}
+	return false
 }
 
 // recentCriticalScoreThreshold 是近期快通道的 CVSS 分数门槛。
@@ -223,6 +313,7 @@ func isRecentCritical(score *float64, kev bool) bool {
 // RateLimited signals a 429 so the sync loop can back off without treating it
 // as a source failure.
 type RateLimited struct{ RetryAfter time.Duration }
+
 func (e *RateLimited) Error() string {
 	if e.RetryAfter > 0 {
 		return fmt.Sprintf("nvd rate limited, retry after %s", e.RetryAfter)
