@@ -1,8 +1,10 @@
 package vulnintel
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -64,6 +66,11 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if !t.enabled || !isTransportFailure(err) {
 		return resp, err
 	}
+	// 调用方/整轮预算已经结束（或 Client.Timeout 已取消请求）时，不要再换路
+	// 重试——重试只会立刻失败，还会多打一次上游。
+	if req.Context().Err() != nil {
+		return resp, err
+	}
 	// 代理失败 → 直连重试一次。请求体已经被代理消费过（若是流式），重放
 	// 可能不完整；但情报源全是 GET，没有请求体，安全。
 	if req.Body != nil && req.GetBody == nil {
@@ -85,6 +92,14 @@ func isTransportFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	// 超时是典型的「换条路可能就好」：本地代理慢/卡住时，直连往往能通。
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	// 代理返回的 502（Bad Gateway）也是路的问题：代理自己没拿到上游的响应。
 	var proxyErr interface{ StatusCode() int }
 	if errors.As(err, &proxyErr) && proxyErr.StatusCode() == http.StatusBadGateway {
@@ -92,9 +107,9 @@ func isTransportFailure(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	for _, m := range []string{
-		"eof",                     // TLS 握手/读取时对端断开（代理隧道不转发的典型症状）
-		"connection reset",        // 目标或中间设备重置
-		"connection refused",      // 端口没人听
+		"eof",                // TLS 握手/读取时对端断开（代理隧道不转发的典型症状）
+		"connection reset",   // 目标或中间设备重置
+		"connection refused", // 端口没人听
 		"broken pipe",
 		"no route to host",
 		"network is unreachable",
@@ -103,6 +118,8 @@ func isTransportFailure(err error) bool {
 		"unexpected eof",
 		"proxyconnect",
 		"transport connection broken",
+		"client.timeout",            // net/http Client.Timeout（含等待响应头/读 body 超时）
+		"context deadline exceeded", // 请求级超时/截止时间
 	} {
 		if strings.Contains(msg, m) {
 			return true
