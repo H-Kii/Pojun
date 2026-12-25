@@ -90,6 +90,8 @@ func TestIsTransportFailure(t *testing.T) {
 		`read tcp: connection reset by peer`,
 		`net/http: TLS handshake timeout`,
 		`Get "https://x": i/o timeout`,
+		`Get "https://x": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`,
+		`nvd api decode: context deadline exceeded`,
 	}
 	for _, msg := range fatal {
 		if !isTransportFailure(errString(msg)) {
