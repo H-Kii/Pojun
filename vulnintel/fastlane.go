@@ -216,10 +216,20 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 			}
 			page, err := client.FetchPublished(ctx, startIndex, fastLanePageSize, winStart, winEnd)
 			if err != nil {
-				// 窗口拉不动（NVD 侧偶发超时）不算失败：游标保留，下轮重试。
+				// 窗口拉不动（NVD 侧偶发超时/限速/网络中断）：
+				// 不推进游标、不标成功——把错误写进 last_error，保留旧游标，
+				// 下一轮从原窗口（含 overlap）重试；否则失败会被当成成功，
+				// 状态页还显示「正常」。
 				log.Printf("[vulnintel] 快通道窗口 %s 第 %d 页失败: %v",
 					winStart.Format("2006-01-02"), startIndex, err)
-				break
+				res.Truncated = true
+				res.Cursor = state.Cursor
+				state.LastError = fmt.Sprintf("快通道窗口 %s 第 %d 页失败: %v",
+					winStart.Format("2006-01-02"), startIndex, err)
+				if serr := st.SaveSyncState(ctx, state); serr != nil {
+					return res, serr
+				}
+				return res, nil
 			}
 			if len(page.Vulnerabilities) == 0 {
 				break
@@ -283,6 +293,14 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 			return res, err
 		}
 		res.Cursor = state.Cursor
+	} else {
+		// 全部窗口追平才算这一轮同步成功；状态页的「最近同步」由此更新。
+		// LastError 已在每个完成窗口清空，这里只补成功时间并落库。
+		state.LastSyncAt = nowPtr()
+		state.LastError = ""
+		if err := st.SaveSyncState(ctx, state); err != nil {
+			return res, err
+		}
 	}
 	return res, nil
 }
