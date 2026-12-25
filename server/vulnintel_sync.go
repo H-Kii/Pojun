@@ -404,6 +404,8 @@ func (m *Manager) recordGhsaState(ctx context.Context, cursor time.Time, total i
 		st.LastError = syncErr.Error()
 	} else {
 		st.LastError = ""
+		now := time.Now()
+		st.LastSyncAt = &now
 	}
 	_ = m.vulnintel.SaveSyncState(ctx, st)
 }
@@ -414,7 +416,11 @@ func (m *Manager) latestGhsaUpdated(ctx context.Context) time.Time {
 		return time.Time{}
 	}
 	var v string
-	err := m.pg.QueryRowContext(ctx, `SELECT COALESCE(MAX(modified_at)::text,'') FROM vuln_cves WHERE source='ghsa'`).Scan(&v)
+	// PostgreSQL 的 timestamptz::text 是 "2026-12-23 07:12:50+08"（空格分隔、
+	// 偏移无冒号），不是 RFC3339；直接 Parse 会失败返回零值，导致游标永不
+	// 前进、每 30 分钟重复拉同一个 7 天窗口。这里在 SQL 里就格式化成 UTC
+	// RFC3339，再解析。
+	err := m.pg.QueryRowContext(ctx, `SELECT COALESCE(to_char(MAX(modified_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'') FROM vuln_cves WHERE source='ghsa'`).Scan(&v)
 	if err != nil || v == "" {
 		return time.Time{}
 	}
